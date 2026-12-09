@@ -1,0 +1,12 @@
+{"type":"user.message","data":{"content":"say OK"}}
+{"type":"assistant.message","ephemeral":true,"data":{"content":"delta"}}
+{"type":"assistant.turn_start"}
+{"type":"assistant.message","data":{"content":"","toolRequests":[{"name":"read"}]}}
+{"type":"tool.execution_start","data":{"toolName":"read","arguments":{"path":"fleet"}}}
+{"type":"tool.execution_complete","data":{"success":true,"result":"contents"}}
+{"type":"tool.execution_start","data":{"toolName":"shell","arguments":{"command":"false"}}}
+{"type":"tool.execution_complete","data":{"success":false,"result":"error"}}
+{"type":"session.usage_checkpoint","data":{"totalPremiumRequests":1}}
+{"type":"assistant.message","data":{"model":"example-model","content":"OK","toolRequests":[],"phase":"final_answer"}}
+{"type":"assistant.turn_end"}
+{"type":"result","sessionId":"11111111-1111-4111-8111-111111111111","exitCode":0,"usage":{"premiumRequests":1,"totalApiDurationMs":4817}}

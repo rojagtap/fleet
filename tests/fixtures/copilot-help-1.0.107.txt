@@ -1,0 +1,8 @@
+  -s, --silent
+  -r, --resume [<value>]
+      --log-dir <directory>
+      --reasoning-effort <level>
+      --context <tier>
+      --session-id <id>
+      --output-format <format>
+      --acp

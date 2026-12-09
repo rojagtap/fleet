@@ -1,0 +1,7 @@
+{
+  "mcpServers": {
+    "docs": { "command": "docs-mcp", "args": ["--stdio"] },
+    "search": { "type": "http", "url": "https://search.example.test/mcp" },
+    "notes": { "command": "notes-mcp" }
+  }
+}

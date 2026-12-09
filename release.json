@@ -1,0 +1,17 @@
+{
+  "name": "agent-fleet-cli",
+  "version": "1.0.0",
+  "commands": [
+    "fleet"
+  ],
+  "npm_files": [
+    "fleet",
+    "ui.js",
+    "package.json",
+    "README.md",
+    "DEPENDENCIES.md",
+    "LICENSE",
+    "docs",
+    "examples"
+  ]
+}

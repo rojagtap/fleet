@@ -1,0 +1,2885 @@
+#!/usr/bin/env node
+'use strict';
+/*
+ * fleet — a daemonless CLI broker bridging Claude Code and OpenAI Codex sessions.
+ *
+ * Two capabilities:
+ *   1. Cross-vendor messaging to LIVE named sessions (delivery that wakes the recipient).
+ *   2. Cross-vendor one-shot agent spawning (a Codex agent from Claude, a Claude agent from Codex).
+ *   GitHub Copilot CLI can be spawned, resumed, and messaged while a fleet --bg run owns it (ACP).
+ *
+ * Design constraints (deliberate, for auditability for a small, auditable installation):
+ *   - ZERO dependencies. Only Node stdlib (node:*). No npm install, no build step.
+ *   - DAEMONLESS. The only listener is a per-run 0600 Unix socket owned by an ACP --bg writer,
+ *     alive exactly as long as that run.
+ *   - Single file. Greppable in one pass: `grep -n "require(" fleet` shows only node: stdlib.
+ *
+ * fleet uses each vendor's own local infrastructure:
+ *   - Claude: connects out to a session's inbox socket. The socket path + auth token are captured
+ *             at `fleet register` time (a session passes its own $CLAUDE_CODE_MESSAGING_SOCKET /
+ *             $CLAUDE_CODE_MESSAGING_TOKEN) and stored in the registry; delivery reads them back.
+ *   - Codex:  shells `codex queue` / `codex exec`, which talk to Codex's own app-server daemon.
+ *   - Copilot: shells `copilot -p`, or owns `copilot --acp` for steerable background runs.
+ *
+ * Discovery (`fleet list`): registry ∪ live Claude inbox sockets under
+ * ($XDG_RUNTIME_DIR || $CLAUDE_CODE_TMPDIR || /tmp)/cc-socks, plus /tmp/cc-socks-<uid>
+ * (Termux fallback: $PREFIX/tmp/cc-socks-<uid>; FLEET_SOCKET_DIR overrides both) ∪
+ * the Codex on-disk session index (~/.codex/session_index.jsonl).
+ *
+ * State: ~/.fleet/registry.json (name -> session record), 0o600. A file, not a daemon.
+ */
+
+const net = require('node:net');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { spawn } = require('node:child_process');
+const { execFileSync, spawnSync } = require('node:child_process');
+const crypto = require('node:crypto');
+
+// ----------------------------------------------------------------------------
+// paths & tiny utils
+// ----------------------------------------------------------------------------
+const HOME = os.homedir();
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// An adapter may declare its own id shape; the default is a UUID.
+function validSessionId(vendor, id) { const a = ADAPTERS[vendor]; return typeof id === 'string' && !!a && (a.sessionIdPattern || UUID_RE).test(id); }
+function shortIdOf(vendor, id, n) { const a = ADAPTERS[vendor]; return a && a.shortId ? a.shortId(id, n) : String(id || '').replace(/[^A-Za-z0-9]/g, '').slice(0, n); }
+const FLEET_DIR = process.env.FLEET_DATA_DIR ? path.resolve(process.env.FLEET_DATA_DIR) : path.join(HOME, '.fleet');
+const REGISTRY = path.join(FLEET_DIR, 'registry.json');
+const INBOX_DIR = path.join(FLEET_DIR, 'inbox');
+const RUNS_DIR = path.join(FLEET_DIR, 'runs'); // background-subagent progress logs (fleet status)
+
+const COLORS = {
+  reset: '\x1b[0m', dim: '\x1b[2m', bold: '\x1b[1m',
+  green: '\x1b[32m', red: '\x1b[31m', yellow: '\x1b[33m', gray: '\x1b[90m',
+};
+const useColor = process.stdout.isTTY && !('NO_COLOR' in process.env) && !process.argv.includes('--no-color');
+function c(color, s) { return useColor ? COLORS[color] + s + COLORS.reset : s; }
+function vendorTag(vendor, name) {
+  const tag = `[${name}·${vendor}]`;
+  return useColor ? adapterOf(vendor).color + tag + COLORS.reset : tag;
+}
+function die(msg, code = 1) { process.stderr.write(c('red', 'fleet: ' + msg) + '\n'); process.exit(code); }
+const EXIT_UNSUPPORTED = 3; // the vendor can't do this (a vendor limit, not a fleet error); nothing was done
+// Text for operations an adapter lacks; legacy callers use the first refusal provider.
+function refusalMessage(kind, ctx = {}) {
+  const a = ADAPTERS[ctx.vendor] || Object.values(ADAPTERS).find(x => x.text && x.text.refusals && x.text.refusals.register);
+  const r = a.text.refusals;
+  return (r[kind] || r.register)(ctx);
+}
+function refuse(kind, ctx) {
+  const r = GATED_PARAMS.includes(kind) && ctx && ctx.vendor ? paramRefusal(ctx.vendor, kind) : refusalMessage(kind, ctx);
+  process.stderr.write(c('red', 'fleet: ' + r.head) + '\n' + r.hint + '\n'); // hint uncolored: copy-pasteable
+  process.exit(EXIT_UNSUPPORTED);
+}
+// Can a finished subagent's result be pushed to this phonebook record? false only when fleet can tell.
+function fromUnreachable(rec) {
+  if (!rec || !capsOf(rec.vendor) || !capsOf(rec.vendor).joinLive) return true;
+  const a = ADAPTERS[rec.vendor];
+  return !!a.reachable && !a.reachable(rec);
+}
+const ALWAYS_STEPS = new Set(['writable', 'keep']);
+const PARAM_DEFAULTS = { context: 'long' };
+const GATED_PARAMS = ['effort', 'context'];
+function contextOf(opts) { const v = opts.context || 'long'; if (v !== 'long' && v !== 'default') die(`invalid --context '${v}': use long or default`); return v; }
+function unsupportedParam(v, opts) { const k = capsOf(v); return GATED_PARAMS.find(p => opts[p] && opts[p] !== PARAM_DEFAULTS[p] && k && k[p] === false) || null; }
+function formatPayload(text, from) { return from ? `[fleet message from ${from}]\n${text}` : text; }
+function adapterOf(v) { return ADAPTERS[v] || ADAPTERS[DEFAULT_VENDOR]; }
+function listOr(ids) { return ids.length < 2 ? ids.join('') : ids.slice(0, -1).join(', ') + ' or ' + ids[ids.length - 1]; }
+function capsOf(v) {
+  const a = ADAPTERS[v];
+  if (!a) return undefined;
+  const vi = VI_CACHE.get(v) || unknownVi(a), caps = { ...a.caps };
+  for (const f of a.features || []) for (const [k, value] of Object.entries(f.caps || {})) {
+    if (vi.on(f.id)) caps[k] = value;
+    else if (typeof value === 'boolean') caps[k] = false;
+  }
+  caps.liveMessaging = caps.joinLive; // deprecated alias
+  return caps;
+}
+
+// Feature versions are verified baselines, not claims about the first supporting release.
+function parseVersion(text) { const m = /(\d+)\.(\d+)(?:\.(\d+))?/.exec(String(text || '')); return m ? `${+m[1]}.${+m[2]}.${+(m[3] || 0)}` : null; }
+function cmpVersion(a, b) { const x = a.split('.').map(Number), y = b.split('.').map(Number); for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] < y[i] ? -1 : 1; return 0; }
+function parseFeatureOverrides(s) {
+  const map = {}, ignored = [];
+  for (const entry of String(s || '').split(',').map(x => x.trim()).filter(Boolean)) {
+    const m = /^([^=\s]+)\s*=\s*(on|off)$/.exec(entry);
+    if (m) map[m[1]] = m[2] === 'on'; else ignored.push(entry);
+  }
+  return { map, ignored };
+}
+function featureOverrides(ov) {
+  const known = new Set(Object.values(ADAPTERS).flatMap(a => (a.features || []).map(f => f.id)));
+  return { applied: Object.keys(ov.map).filter(id => known.has(id)), ignored: [...ov.ignored, ...Object.keys(ov.map).filter(id => !known.has(id))] };
+}
+function detectVendor(a, probe, ov = parseFeatureOverrides('')) {
+  const tested = a.testedVersions || { min: '0.0.0', max: '0.0.0' };
+  const installed = probe !== null, rawVersion = installed ? probe.versionText ?? '' : null;
+  const version = installed ? (a.parseVersion || parseVersion)(rawVersion) : null;
+  const status = !installed ? 'missing' : !version ? 'unrecognized-version' : cmpVersion(version, tested.min) < 0 ? 'older-than-tested' : cmpVersion(version, tested.max) > 0 ? 'newer-than-tested' : 'ok';
+  const features = {};
+  for (const f of a.features || []) {
+    let enabled, source;
+    if (Object.hasOwn(ov.map, f.id)) { enabled = ov.map[f.id]; source = 'override'; }
+    else if (!installed) { enabled = cmpVersion(tested.min, f.since) >= 0; source = 'missing'; }
+    else if (f.probe && probe.helpText != null) { f.probe.lastIndex = 0; enabled = f.probe.test(probe.helpText); source = 'probe'; }
+    else { enabled = !version || cmpVersion(version, f.since) >= 0; source = 'version'; }
+    features[f.id] = { enabled, source, since: f.since, verified: f.verified };
+  }
+  return { id: a.id, installed, rawVersion, version, status, tested, features, overrides: featureOverrides(ov), on: id => !!features[id]?.enabled };
+}
+function unknownVi(a) { return detectVendor(a, null, parseFeatureOverrides(process.env.FLEET_FEATURES)); }
+const VI_CACHE = new Map();
+function vendorInfo(id) {
+  if (VI_CACHE.has(id)) return VI_CACHE.get(id);
+  const a = adapterOf(id), ov = parseFeatureOverrides(process.env.FLEET_FEATURES);
+  const read = args => {
+    try {
+      const r = spawnSync(a.bin, args, { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, ...adapterEnv(a, spawnSpec({}), unknownVi(a)) } });
+      return r.error && r.error.code !== 'ETIMEDOUT' ? null : String(r.stdout || '') + String(r.stderr || '');
+    } catch { return null; }
+  };
+  const versionText = read(a.versionArgs || ['--version']);
+  const probe = versionText === null ? null : { versionText, helpText: (a.features || []).some(f => f.probe && !Object.hasOwn(ov.map, f.id)) ? read(a.helpArgs || ['--help']) : null };
+  const vi = detectVendor(a, probe, ov);
+  VI_CACHE.set(id, vi);
+  return vi;
+}
+function primeVendorInfo(id, probe) { VI_CACHE.set(id, detectVendor(ADAPTERS[id], probe, parseFeatureOverrides(process.env.FLEET_FEATURES))); }
+function gateRefusal(a, f, vi) {
+  const source = vi.features[f.id].source;
+  if (source === 'override') return { head: `${f.param} is disabled for ${a.id} by FLEET_FEATURES (${f.id}=off).`, hint: `  Remove that entry, or drop ${f.param}.` };
+  if (source === 'missing') return { head: `${f.param} needs ${a.id} >= ${f.since} (${a.bin} not found on PATH).`, hint: `  Install ${a.bin}, or drop ${f.param}.` };
+  const head = vi.version && cmpVersion(vi.version, f.since) < 0
+    ? `${f.param} needs ${a.id} >= ${f.since} (installed: ${vi.version}). Update with: ${f.fix}`
+    : `${f.param} needs ${a.id} >= ${f.since} (installed: ${vi.version}, whose --help does not list it). If it does work, force it with: FLEET_FEATURES=${f.id}=on`;
+  return { head, hint: `  Or drop ${f.param}.` };
+}
+function paramRefusal(v, p) {
+  const a = ADAPTERS[v], vi = VI_CACHE.get(v) || unknownVi(a);
+  const f = (a.features || []).find(x => x.caps && x.caps[p] === true && !vi.on(x.id));
+  return f ? gateRefusal(a, f, vi) : refusalMessage(p, { vendor: v });
+}
+const WARNED_VENDORS = new Set();
+function warnUntested(v) {
+  const vi = VI_CACHE.get(v) || unknownVi(ADAPTERS[v]);
+  if (vi.status !== 'newer-than-tested' || WARNED_VENDORS.has(v)) return;
+  WARNED_VENDORS.add(v);
+  process.stderr.write(c('dim', `fleet: ${v} ${vi.version} is newer than fleet has tested (${vi.tested.max}); if something breaks, see fleet doctor / FLEET_FEATURES`) + '\n');
+}
+
+// 0o700 dirs so the registry (which holds Claude auth tokens) is not group/world-readable.
+// mkdir's mode is a no-op on an existing dir, so chmod explicitly to repair a pre-existing
+// loose-perm install (e.g. created by an older fleet before this hardening).
+function ensureDirs() {
+  fs.mkdirSync(FLEET_DIR, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(INBOX_DIR, { recursive: true, mode: 0o700 });
+  try { fs.chmodSync(FLEET_DIR, 0o700); fs.chmodSync(INBOX_DIR, 0o700); } catch { /* best effort */ }
+}
+function ensureRunsDir() { ensureDirs(); fs.mkdirSync(RUNS_DIR, { recursive: true, mode: 0o700 }); try { fs.chmodSync(RUNS_DIR, 0o700); } catch {} }
+
+// Session names cross a two-party trust boundary (a peer agent picks them) and are used to
+// build filesystem paths (~/.fleet/inbox/<name>.jsonl). Reject anything that isn't a single
+// safe path segment, so a crafted name like '../../.codex/session_index' cannot escape the
+// inbox dir on read/append/delete. This is the central security property of the broker.
+function validName(name) {
+  return typeof name === 'string'
+    && name.length > 0
+    && name.length <= 128
+    && name === path.basename(name)
+    && !name.startsWith('.')
+    && !name.includes('/')
+    && !name.includes('\\')
+    && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name);
+}
+function requireValidName(name, what) {
+  if (!validName(name)) die(`invalid ${what || 'session'} name '${name}': must be a single path segment (no '/', '..', leading '.', or control chars)`);
+  return name;
+}
+
+// Sanitize an arbitrary string (e.g. a cwd basename) into a valid session-name segment.
+function sanitizeName(s) {
+  const cleaned = String(s || '').replace(/[^A-Za-z0-9._-]/g, '-').replace(/^[.-]+/, '').replace(/-+/g, '-').slice(0, 48);
+  return validName(cleaned) ? cleaned : '';
+}
+// Pick a unique name in the registry for THIS session (keyed by sessionId): reuse the existing
+// entry's name if this session is already registered; otherwise take `base`, suffixing -2, -3, …
+// if a DIFFERENT session already holds it. Keeps auto-named sessions collision-free and stable.
+function uniqueNameFor(reg, base, sessionId, vendor) {
+  for (const k of Object.keys(reg)) if (reg[k] && reg[k].sessionId && reg[k].sessionId === sessionId) return k;
+  if (!reg[base]) return base;
+  for (let i = 2; i < 1000; i++) { const cand = `${base}-${i}`; if (!reg[cand]) return cand; }
+  return `${base}-${shortIdOf(vendor, sessionId, 6)}`;
+}
+
+// ----------------------------------------------------------------------------
+// registry — the only persistent state
+// ----------------------------------------------------------------------------
+function loadRegistry() {
+  try {
+    const raw = fs.readFileSync(REGISTRY, 'utf8');
+    const obj = JSON.parse(raw);
+    return obj && typeof obj === 'object' ? obj : {};
+  } catch { return {}; }
+}
+function saveRegistry(reg) {
+  ensureDirs();
+  const tmp = REGISTRY + '.' + crypto.randomBytes(8).toString('hex') + '.tmp';
+  // 0o600: the registry stores Claude auth tokens; keep it owner-only. writeFileSync's mode
+  // only applies at creation, so chmod explicitly to repair an existing loose tmp/target.
+  fs.writeFileSync(tmp, JSON.stringify(reg, null, 2), { mode: 0o600 });
+  fs.chmodSync(tmp, 0o600);
+  fs.renameSync(tmp, REGISTRY); // atomic replace
+}
+
+// Cross-process mutual exclusion without a daemon: an O_EXCL lock file holding the owner's pid.
+// A lock whose owner is dead, or that is older than LOCK_STALE_MS, is broken (a crashed holder must
+// not wedge every later command). Waiting uses Atomics.wait, so callers stay synchronous.
+const LOCK_STALE_MS = 10000, LOCK_WAIT_MS = 15000;
+function withLock(lockPath, fn) {
+  ensureDirs();
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  for (;;) {
+    try { fs.writeFileSync(lockPath, String(process.pid), { flag: 'wx', mode: 0o600 }); break; }
+    catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+      let stale = false;
+      try {
+        const st = fs.statSync(lockPath);
+        const owner = Number(fs.readFileSync(lockPath, 'utf8'));
+        stale = Date.now() - st.mtimeMs > LOCK_STALE_MS || (owner > 0 && !pidAlive(owner));
+      } catch { continue; } // vanished between open and stat: retry at once
+      if (stale) { try { fs.rmSync(lockPath, { force: true }); } catch {} continue; }
+      if (Date.now() > deadline) throw new Error(`timed out waiting for lock ${lockPath}`);
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    }
+  }
+  try { return fn(); } finally { try { fs.rmSync(lockPath, { force: true }); } catch {} }
+}
+// Every registry change goes through here: load, mutate, save under one lock, so concurrent
+// writers (hooks at session start, --bg writers finishing, register/rename) never lose updates.
+// fn mutates reg in place; return false to skip the save.
+function updateRegistry(fn) {
+  return withLock(REGISTRY + '.lock', () => {
+    const reg = loadRegistry();
+    const r = fn(reg);
+    if (r !== false) saveRegistry(reg);
+    return r;
+  });
+}
+
+// ----------------------------------------------------------------------------
+// register — a session joins the namespace
+// ----------------------------------------------------------------------------
+function cmdRegister(opts) {
+  if (capsOf(opts.vendor) && !capsOf(opts.vendor).joinLive) refuse('register', { vendor: opts.vendor });
+  if (!ADAPTERS[opts.vendor] || !ADAPTERS[opts.vendor].deliver) die(`register requires --vendor ${Object.values(ADAPTERS).filter(a => a.deliver).map(a => a.id).join('|')}`);
+  if (!opts.name) die('register requires --name');
+  requireValidName(opts.name);
+  updateRegistry(reg => {
+    reg[opts.name] = {
+      name: opts.name,
+      vendor: opts.vendor,
+      sessionId: opts.sessionId || opts.session || null,
+      cwd: opts.cwd || process.cwd(),
+      claudeSocket: opts.socket || null,
+      claudeToken: opts.token || null,
+      pid: opts.pid ? Number(opts.pid) : null,
+      lastSeen: nowStamp(),
+    };
+  });
+  process.stdout.write(`registered ${vendorTag(opts.vendor, opts.name)}\n`);
+}
+
+// register-hook — invoked BY a vendor's SessionStart hook (Claude OR Codex; both expose one
+// with an identical stdin shape: {session_id, cwd, source, ...}). Self-registers THIS session so
+// even a zero-turn session is immediately addressable — the gap that otherwise forced a manual id.
+// Fires on every source (startup/resume/clear/compact/fork); re-registering each time keeps the
+// phonebook pointing at the live address (a resumed Claude session has a NEW socket). Fails
+// silently (exit 0) — a broker helper must never disrupt or slow session startup.
+//
+// --vendor selects the side:
+//   claude: delivery is via the inbox socket, so capture socket+token from the env Claude exports.
+//   codex:  delivery is via `codex queue --thread <id>`, so only the thread id is needed (no socket).
+function cmdRegisterHook(opts) {
+  const vendor = ADAPTERS[opts.vendor] && ADAPTERS[opts.vendor].self ? opts.vendor : DEFAULT_SELF_VENDOR;
+  const self = ADAPTERS[vendor].self;
+  let input = '';
+  process.stdin.setEncoding('utf8');
+  process.stdin.on('data', (d) => { input += d; });
+  process.stdin.on('end', () => {
+    try {
+      const hook = input.trim() ? JSON.parse(input) : {};
+      const sessionId = hook.session_id || null;
+      const cwd = hook.cwd || process.cwd();
+      // Name precedence, best → worst:
+      //   1. explicit — a name you set (FLEET_SESSION_NAME, or Claude's CLAUDE_CODE_SESSION_NAME
+      //      which is only set when you've used --name / /rename).
+      //   2. cwd basename — a human-meaningful default so `fleet list` is navigable without renaming
+      //      (a session in ~/projects/backend-api registers as `backend-api`, not `claude-73c82c8c`).
+      //      Collisions (two sessions, same dir) get -2/-3 suffixes.
+      //   3. id-derived — last-resort stable fallback when cwd yields no usable name.
+      // Auto-assigned conversation titles still can't be captured (they don't exist at start).
+      const explicit = (process.env.FLEET_SESSION_NAME || (self.nameEnv ? process.env[self.nameEnv] : '') || '').trim();
+      const fields = self.fromHook(hook, process.env);
+      if (!fields) return finishHook();
+      // Name choice reads the registry, so it happens inside the same lock as the write: two sessions
+      // starting in one directory must not both claim the same name.
+      updateRegistry(reg => {
+        let name = '';
+        if (validName(explicit)) name = explicit;
+        else {
+          const base = sanitizeName(path.basename(cwd));
+          if (base) name = uniqueNameFor(reg, base, sessionId, vendor);
+        }
+        if (!validName(name)) name = sessionId ? `${vendor}-` + shortIdOf(vendor, sessionId, 8) : '';
+        if (!validName(name)) return false; // can't form a safe name → skip quietly
+        const rec = { name, vendor, sessionId, cwd, pid: null, lastSeen: nowStamp(), source: hook.source || null, ...fields };
+        // Drop any prior entry for the SAME session id under a different name — otherwise renaming a
+        // session (id-derived name at startup → explicit name after /rename on resume) would leave a
+        // stale duplicate pointing at a now-replaced address. One session id → one phonebook entry.
+        if (sessionId) for (const k of Object.keys(reg)) {
+          if (k !== name && reg[k] && reg[k].sessionId === sessionId) delete reg[k];
+        }
+        reg[name] = rec;
+      });
+    } catch { /* never disrupt startup */ }
+    finishHook();
+  });
+  process.stdin.on('error', () => finishHook());
+}
+// SessionStart hooks may print JSON to stdout to inject context; we want NO injection, so emit
+// nothing and exit 0 — a broker helper must never disrupt or slow session startup.
+function finishHook() { process.exit(0); }
+
+// rename — alias THE CURRENT session to a new phonebook name, right now, with no restart. For the
+// common habit of naming a session after launch: run `fleet rename <new>` from that session's own
+// terminal (via Bash). It self-identifies from the env the host exports (Claude: session id +
+// inbox socket/token; Codex: thread id via --session), re-registers under <new>, and drops the old
+// id-derived entry so there is no duplicate. This is the instant alternative to waiting for the
+// next resume to pick up a /rename.
+function cmdRename(args, opts) {
+  if (capsOf(opts.vendor) && !capsOf(opts.vendor).joinLive) refuse('register', { vendor: opts.vendor });
+  const newName = args[0] || opts.name;
+  if (!newName) die('rename requires a new name: fleet rename <new-name>');
+  requireValidName(newName, 'new session');
+  const explicit = ADAPTERS[opts.vendor];
+  const a = explicit && !(explicit.self && explicit.self.detect) ? explicit :
+    Object.values(ADAPTERS).find(x => x.self && x.self.detect && x.self.detect(process.env)) || explicit || ADAPTERS[DEFAULT_SELF_VENDOR];
+  const vendor = a.id;
+  let identified;
+  try { identified = a.self.fromEnv(opts, process.env); }
+  catch (e) { die(e.message); }
+  const { sessionId, ...fields } = identified;
+  const rec = { name: newName, vendor, sessionId, cwd: opts.cwd || process.cwd(), pid: null, lastSeen: nowStamp(), renamed: true, ...fields };
+  updateRegistry(reg => {
+    // Drop any prior entry for the same session (id OR same socket) so renaming never leaves a stale dup.
+    for (const k of Object.keys(reg)) {
+      if (k === newName) continue;
+      const r = reg[k];
+      if (!r) continue;
+      if ((sessionId && r.sessionId === sessionId) || (rec.claudeSocket && r.claudeSocket === rec.claudeSocket)) delete reg[k];
+    }
+    reg[newName] = rec;
+  });
+  process.stdout.write(c('green', `✓ renamed this session → ${vendorTag(vendor, newName)}`) + c('dim', ' (others can now `fleet send ' + newName + ' "..."`)\n'));
+}
+
+// Timestamp without Date.now sensitivity in workflows (fine in CLI runtime).
+function nowStamp() { return new Date().toISOString(); }
+
+// ----------------------------------------------------------------------------
+// list — unified namespace: registry ∪ live Claude sockets ∪ Codex index
+// ----------------------------------------------------------------------------
+function sessionRows(opts = {}) {
+  const reg = loadRegistry();
+  const rows = [];
+  const seen = new Set();
+
+  for (const name of Object.keys(reg)) {
+    const r = reg[name];
+    const a = adapterOf(r.vendor);
+    const status = a.recordStatus ? a.recordStatus(r) : { live: r.sessionId ? null : false, detail: r.sessionId || '' };
+    rows.push({ name, vendor: r.vendor, live: status.live, detail: status.detail, cwd: r.cwd });
+    seen.add(`${r.vendor}:${r.sessionId || (a.address && a.address(r)) || name}`);
+  }
+
+  if (!opts.registeredOnly) for (const a of Object.values(ADAPTERS)) {
+    if (a.discover) rows.push(...a.discover(reg, seen));
+  }
+
+  return rows;
+}
+
+function cmdList(opts) {
+  const rows = sessionRows(opts);
+  if (opts.json) { process.stdout.write(JSON.stringify(rows, null, 2) + '\n'); return; }
+  if (!rows.length) { process.stdout.write(c('gray', 'no sessions. Register one: fleet register --vendor claude --name <n> ...\n')); return; }
+
+  if (opts.json) { process.stdout.write(JSON.stringify(rows, null, 2) + '\n'); return; }
+  for (const r of rows) {
+    const status = r.live === true ? c('green', '● live') : r.live === false ? c('red', '○ dead') : c('gray', '· known');
+    const disc = r.discovered ? c('gray', ' (discovered)') : '';
+    process.stdout.write(`${status}  ${vendorTag(r.vendor, r.name)}${disc}  ${c('dim', r.detail)}\n`);
+  }
+}
+
+// ----------------------------------------------------------------------------
+// deliver — send a message that WAKES a live session
+// ----------------------------------------------------------------------------
+
+async function cmdSend(args, opts) {
+  const target = args[0];
+  const text = args.slice(1).join(' ') || opts.message;
+  if (!target) die('send requires a target session name');
+  if (!text) die('send requires message text');
+  const reg = loadRegistry();
+  let rec = reg[target];
+  // Resolve an unregistered session through each adapter's discovery source.
+  if (!rec) for (const a of Object.values(ADAPTERS)) {
+    if (a.resolve) rec = a.resolve(target);
+    if (rec) break;
+  }
+  // Run-owned transports are recorded in the log; sending never probes a vendor.
+  if (!rec && validName(target)) {
+    const run = readRun(target);
+    if (run && (run.acp || run.acpSocket)) return sendToRun(target, run, text, opts);
+    if (run && capsOf(run.meta.vendor) && !capsOf(run.meta.vendor).joinLive)
+      refuse(run.status === 'running' ? 'send-running' : 'send', { vendor: run.meta.vendor, name: target, message: text, from: opts.from });
+  }
+  if (opts.queue) die(`--queue applies only to a running ACP background agent ('${target}' is not one)`);
+  if (!rec) die(`unknown session '${target}'. Run: fleet list`);
+  if (capsOf(rec.vendor) && !capsOf(rec.vendor).joinLive) refuse('send', { vendor: rec.vendor, name: rec.name, message: text, from: opts.from });
+
+  try {
+    const a = adapterOf(rec.vendor);
+    await a.deliver(rec, formatPayload(text, opts.from));
+    process.stdout.write(c('green', `✓ delivered to ${vendorTag(rec.vendor, rec.name)}\n`));
+  } catch (e) {
+    // Pull-mode fallback: drop into the recipient's inbox file so `fleet inbox` can surface it.
+    writeInbox(rec.name, { from: opts.from || 'unknown', text, at: nowStamp(), undelivered: true });
+    die(`live delivery failed (${e.message}); queued to pull-mode inbox for '${rec.name}'. It will see it on 'fleet inbox'.`, 2);
+  }
+}
+
+function refuseEnded(h, run, text, opts) {
+  run = readRun(h) || run;
+  const head = `can't message '${h}': it is no longer running (${run.status}). Nothing was sent.`;
+  const hint = run.resumable ? `  Instead: continue it with the message (prior work is kept):\n    fleet resume ${h} ${JSON.stringify(text)}` :
+    `  Instead: start a new agent with the message as its task:\n    fleet spawn ${run.meta.vendor} ${JSON.stringify(text)}${opts.from ? ' --from ' + opts.from : ''}`;
+  process.stderr.write(c('red', 'fleet: ' + head) + '\n' + hint + '\n');
+  process.exit(EXIT_UNSUPPORTED);
+}
+async function sendToRun(h, run, text, opts) {
+  if (run.acpError) {
+    process.stderr.write(c('red', `fleet: '${h}' has no message endpoint (${run.acpError}). Nothing was sent.`) + `\n  Instead: fleet stop ${h} && fleet resume ${h} ${JSON.stringify(text)}\n`);
+    process.exit(EXIT_UNSUPPORTED);
+  }
+  if (run.status !== 'running') return refuseEnded(h, run, text, opts);
+  const until = Date.now() + 15000;
+  let reply;
+  while (true) {
+    try { reply = await deliverToRun(h, formatPayload(text, opts.from), opts.queue); break; }
+    catch (e) {
+      if (['ENOENT', 'ECONNREFUSED'].includes(e.code)) {
+        run = readRun(h) || run;
+        if (run.status !== 'running') return refuseEnded(h, run, text, opts);
+        if (Date.now() >= until) die(`delivery to '${h}' is unconfirmed (run endpoint did not come up); check: fleet status ${h}`);
+        if (run.current.some(l => l.kind === '_acp') && fs.existsSync(acpSocketPath(h)))
+          die(`delivery to '${h}' is unconfirmed (${e.message}); check: fleet status ${h}`);
+        await new Promise(resolve => setTimeout(resolve, 100));
+        continue;
+      }
+      die(`delivery to '${h}' is unconfirmed (${e.message}); check: fleet status ${h}`);
+    }
+  }
+  if (reply?.error === 'ended') return refuseEnded(h, run, text, opts);
+  if (reply?.error === 'bad-request') die(`'${h}' rejected the message (bad-request)`);
+  if (!reply?.ok || !['idle', 'interrupted', 'queued'].includes(reply.delivered)) die(`delivery to '${h}' is unconfirmed (invalid endpoint reply); check: fleet status ${h}`);
+  const suffix = reply.delivered === 'interrupted' ? ' (interrupted the current turn)' : reply.delivered === 'queued' ? ' (queued: it will be read when the current turn ends)' : '';
+  process.stdout.write(c('green', `✓ delivered to ${vendorTag(run.meta.vendor, h)}${suffix}\n`));
+}
+
+function writeInbox(name, entry) {
+  ensureDirs();
+  requireValidName(name);
+  // Same lock as --drain, so a message can't land between drain's read and its delete.
+  withLock(path.join(INBOX_DIR, `${name}.lock`), () => fs.appendFileSync(path.join(INBOX_DIR, `${name}.jsonl`), JSON.stringify(entry) + '\n', { mode: 0o600 }));
+}
+function cmdInbox(opts) {
+  const name = opts.name || opts.self;
+  if (!name) die('inbox requires --name <self>');
+  requireValidName(name);
+  const f = path.join(INBOX_DIR, `${name}.jsonl`);
+  let raw;
+  const read = () => { raw = fs.readFileSync(f, 'utf8'); if (opts.drain) fs.rmSync(f, { force: true }); };
+  try { if (opts.drain) withLock(path.join(INBOX_DIR, `${name}.lock`), read); else read(); }
+  catch { process.stdout.write(c('gray', '(inbox empty)\n')); return; }
+  const lines = raw.split('\n').filter(Boolean);
+  if (!lines.length) { process.stdout.write(c('gray', '(inbox empty)\n')); return; }
+  for (const l of lines) {
+    try { const e = JSON.parse(l); process.stdout.write(`${c('dim', e.at)} from ${c('bold', e.from)}: ${e.text}\n`); } catch {}
+  }
+}
+
+// ----------------------------------------------------------------------------
+// render — print a normalized event, vendor-tagged
+// ----------------------------------------------------------------------------
+function renderEvent(ev) {
+  const tag = vendorTag(ev.vendor, ev.name);
+  switch (ev.kind) {
+    case 'session': process.stdout.write(`${tag} ${c('dim', 'session ' + (ev.sessionId || '') + (ev.model ? ' · ' + ev.model : ''))}\n`); break;
+    case 'assistant_text': if (ev.text && ev.text.trim()) process.stdout.write(`${tag} ${ev.text.trim()}\n`); break;
+    case 'reasoning': if (ev.text && ev.text.trim()) process.stdout.write(`${tag} ${c('gray', '(thinking) ' + ev.text.trim().slice(0, 200))}\n`); break;
+    case 'tool_begin': process.stdout.write(`${tag} ${c('yellow', '⚙ ' + ev.tool)} ${c('dim', (ev.text || '').slice(0, 80))}\n`); break;
+    case 'tool_end': process.stdout.write(`${tag} ${ev.ok ? c('green', '✓') : c('red', '✗')} ${c('dim', ev.tool)}\n`); break;
+    case 'turn_failed': process.stdout.write(`${tag} ${c('red', 'turn failed: ' + (ev.text || ''))}\n`); break;
+    case 'turn_complete': {
+      const u = ev.usage || {};
+      const inTok = u.input_tokens ?? u.inputTokens ?? '?';
+      const outTok = u.output_tokens ?? u.outputTokens ?? '?';
+      const cost = ev.costUsd != null ? ` · $${ev.costUsd.toFixed(4)}` : '';
+      process.stdout.write(`${tag} ${c('dim', u.premiumRequests != null ? `turn complete · premium requests=${u.premiumRequests}` : `turn complete · in=${inTok} out=${outTok}${cost}`)}\n`);
+      break;
+    }
+    default: break;
+  }
+}
+
+// ----------------------------------------------------------------------------
+// spawn — one-shot headless agent of either vendor
+// ----------------------------------------------------------------------------
+function spawnSpec(opts, vendor) {
+  // Fail CLOSED: only an explicit `--sandbox workspace-write` grants write capability. Any typo,
+  // unknown value, or bare `--sandbox` (which parseArgs makes boolean true) stays read-only, so a
+  // spawn driven by relayed/untrusted input can never accidentally get write + auto-accepted edits.
+  if (opts.sandbox !== undefined && opts.sandbox !== 'read-only' && opts.sandbox !== 'workspace-write') {
+    die(`invalid --sandbox '${opts.sandbox}': use 'read-only' or 'workspace-write'`);
+  }
+  const writable = opts.sandbox === 'workspace-write';
+  // Persisted unless the mode is ephemeral (see persistMode). A resume always needs the saved session.
+  const keep = persistMode(opts) !== 'ephemeral' || !!opts.resumeId;
+  let mcp;
+  try { mcp = mcpSelection(opts, ADAPTERS[vendor]); } catch (e) { die(e.message); }
+  return { ...opts, writable, keep, persist: persistMode(opts), resume: opts.resumeId, context: contextOf(opts), mcp };
+}
+
+// --mcp / --mcp-config → the MCP servers a worker may load, or null (neither given: vendor default, unchanged).
+// The file ({"mcpServers": {...}}) is the catalog fleet controls: --mcp picks names from it, 'none' (or an empty
+// workflow list) picks nothing, and no --mcp picks everything in it. Without a file, --mcp names come from the
+// vendor: an adapter's mcpDefinitions() supplies the definitions, or mcpOwnDefinitions lets the vendor hold them.
+// Returns { selected: [names], servers: {name: def} for selected, others: [file names not selected], file }.
+const MCP_NAME_RE = /^[A-Za-z0-9_-]+$/;
+function mcpSelection(opts, adapter = {}) {
+  if (opts.mcp === undefined && !opts.mcpConfig) return null;
+  let names = null;
+  if (opts.mcp !== undefined) {
+    const list = Array.isArray(opts.mcp) ? opts.mcp.map(String) : String(opts.mcp).split(',').map(x => x.trim());
+    names = list.length === 1 && list[0] === 'none' ? [] : list;
+    if (names.includes('none')) throw new Error("--mcp none can't be combined with server names");
+    for (const n of names) if (!MCP_NAME_RE.test(n)) throw new Error(`invalid MCP server name '${n}': use letters, digits, - or _`);
+  }
+  if (!opts.mcpConfig) {
+    if (names.length && adapter.mcpDefinitions) {
+      const { from, servers } = adapter.mcpDefinitions();
+      const missing = names.filter(n => !Object.hasOwn(servers, n));
+      if (missing.length) throw new Error(`unknown MCP server${missing.length > 1 ? 's' : ''} for ${adapter.id}: ${missing.join(', ')} (${from} has: ${Object.keys(servers).join(', ') || 'none'})`);
+      return { selected: names, servers: Object.fromEntries(names.map(n => [n, servers[n]])), others: [], file: null };
+    }
+    // A vendor that holds its own definitions selects by name; the adapter checks the names.
+    if (names.length && !adapter.mcpOwnDefinitions) throw new Error(`--mcp ${names.join(',')} needs --mcp-config <file> with those servers' definitions ({"mcpServers": {...}})`);
+    return { selected: names, servers: {}, others: [], file: null };
+  }
+  const file = path.resolve(String(opts.mcpConfig));
+  let raw, cfg;
+  try { raw = fs.readFileSync(file, 'utf8'); } catch (e) { throw new Error(`cannot read --mcp-config ${file}: ${e.code === 'ENOENT' ? 'no such file' : e.message}`); }
+  try { cfg = JSON.parse(raw); } catch (e) { throw new Error(`--mcp-config ${file} is not valid JSON: ${e.message}`); }
+  const all = cfg && cfg.mcpServers;
+  if (!all || typeof all !== 'object' || Array.isArray(all) || Object.values(all).some(d => !d || typeof d !== 'object' || Array.isArray(d)))
+    throw new Error(`--mcp-config ${file} must be {"mcpServers": {"<name>": {...}, ...}}`);
+  for (const n of Object.keys(all)) if (!MCP_NAME_RE.test(n)) throw new Error(`MCP server name '${n}' in ${file} isn't supported: use letters, digits, - or _`);
+  const selected = names || Object.keys(all);
+  for (const n of selected) if (!Object.hasOwn(all, n)) throw new Error(`unknown MCP server '${n}': not in ${file} (it has: ${Object.keys(all).join(', ') || 'none'})`);
+  return { selected, servers: Object.fromEntries(selected.map(n => [n, all[n]])), others: Object.keys(all).filter(n => !selected.includes(n)), file, whole: names === null };
+}
+function adapterCheck(vendor, opts) {
+  const a = ADAPTERS[vendor];
+  if (!a) return null;
+  const spec = spawnSpec(opts, vendor);
+  // An MCP selection needs an `mcp` step on the path that will run (ACP builds argv from acp.steps only).
+  const acp = spec.bg && acpEnabled(vendor, vendorInfo(vendor));
+  if (spec.mcp && !(a.steps.some(([k]) => k === 'mcp') && (!acp || a.acp.steps.includes('mcp')))) {
+    const r = a.text && a.text.refusals && a.text.refusals.mcp;
+    return { code: EXIT_UNSUPPORTED, ...(r ? r({ vendor, acp }) : { head: `--mcp/--mcp-config aren't supported for ${vendor}${acp ? ' --bg runs' : ''}. Nothing was started.`, hint: '  Drop --mcp/--mcp-config.' }) };
+  }
+  return a.check ? a.check(spec) : null;
+}
+function refuseWith(r) { process.stderr.write(c('red', 'fleet: ' + r.head) + '\n' + (r.hint ? r.hint + '\n' : '')); process.exit(r.code ?? EXIT_UNSUPPORTED); }
+function adapterEnv(a, spec, vi) { return typeof a.env === 'function' ? a.env(spec, vi) : a.env; }
+function buildSpawnCommand(vendor, task, opts, vi) {
+  const spec = spawnSpec(opts, vendor), a = adapterOf(vendor);
+  vi = vi || unknownVi(a);
+  const args = a.head(task, vi);
+  for (const [key, fn] of a.steps) if (ALWAYS_STEPS.has(key) || spec[key]) args.push(...fn(spec[key], spec, vi));
+  if (a.tail) args.push(...a.tail);
+  const built = { cmd: a.bin, args, stdin: a.prompt === 'stdin' ? task : null };
+  const env = adapterEnv(a, spec, vi);
+  if (env && Object.keys(env).length) built.env = { ...env };
+  return built;
+}
+
+// Session lifetime for a spawn:
+//   ephemeral — nothing saved; cannot be resumed. Default for a foreground spawn.
+//   auto      — saved while it runs so it can be resumed if interrupted (auth error, network drop,
+//               crash); deleted from the vendor's session list once it finishes successfully.
+//               Default for --bg.
+//   keep      — saved and kept forever (shows in the vendor's resume lists). `--keep` = `--persist keep`.
+// --bg needs a saved session for mid-run messages to a Codex subagent (`codex queue` reads it).
+function persistMode(opts) {
+  const mode = opts.persist || (opts.keep ? 'keep' : (opts.bg ? 'auto' : 'ephemeral'));
+  if (!['ephemeral', 'auto', 'keep'].includes(mode)) die(`invalid --persist '${mode}': use ephemeral, auto or keep`);
+  return mode;
+}
+
+// Delete only a validated vendor session id.
+function deleteVendorSession(vendor, sessionId) {
+  if (!sessionId || !validSessionId(vendor, sessionId)) return false;
+  return ADAPTERS[vendor].deleteSession(sessionId);
+}
+function sessionMissing(v, id) {
+  const a = ADAPTERS[v];
+  return !!(a && a.sessionExists) && !(id && validSessionId(v, id) && a.sessionExists(id));
+}
+
+function pidAlive(pid) {
+  if (!pid) return false;
+  try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; }
+}
+
+// A spawn is a SUBAGENT: ephemeral by default (work and die, nothing persisted), observable while
+// it runs. Two modes, chosen by the caller per task (like Claude Code's own foreground vs background
+// subagents): default = foreground live-stream; --bg = background with progress captured to a run
+// file that `fleet status <handle>` tails. --keep opts the vendor session into durable persistence.
+function cmdSpawn(args, opts) {
+  const vendor = args[0];
+  const task = args.slice(1).join(' ') || opts.task;
+  if (!capsOf(vendor) || !capsOf(vendor).spawn) die(`spawn requires a vendor: ${Object.keys(ADAPTERS).join(' | ')}`);
+  contextOf(opts);
+  vendorInfo(vendor); warnUntested(vendor);
+  const unsupported = unsupportedParam(vendor, opts);
+  if (unsupported) refuse(unsupported, { vendor });
+  const bad = adapterCheck(vendor, opts); if (bad) refuseWith(bad);
+  if (!task) die('spawn requires a task');
+  const base = `${vendor}-spawn`;
+  let name = opts.name || base;
+  if (!validName(name)) die(`invalid --name '${name}'`);
+  // A handle owns its run log and any vendor session that log still points at. Reusing it would
+  // orphan that session (fleet could no longer resume or clean it) or corrupt a live run's log.
+  // The default handle steps aside to the next free one; an explicit --name is refused.
+  if (!opts.name) for (let i = 2; handleBusy(name); i++) name = `${base}-${i}`;
+  const busy = handleBusy(name);
+  if (busy) die(`run '${name}' ${busy === 'running' ? 'is still running' : 'still owns a saved session'}. Use another --name, or first: fleet ${busy === 'running' ? 'stop' : 'clean'} ${name}`);
+
+  if (opts.bg) return spawnBackground(vendor, task, name, opts);
+  return spawnForeground(vendor, task, name, opts);
+}
+
+// Why a handle can't take a new run: 'running', 'session' (a saved vendor session would be orphaned),
+// or null when it is free (no log, or a finished run with nothing saved — that log is simply replaced).
+function handleBusy(name) {
+  const run = readRun(name);
+  if (!run) return null;
+  if (run.status === 'running') return 'running';
+  const gone = run.end && ['deleted', 'none'].includes(run.end.session);
+  return run.sessionId && run.meta.persist !== 'ephemeral' && !gone ? 'session' : null;
+}
+
+// Spawn errors belong to this run; a later close event must not finish it again.
+function childCloseHandler(child, a, bin, name, emit, onClose) {
+  let closed = false;
+  const close = (code, startError = null) => {
+    if (closed) return;
+    closed = true;
+    onClose(code, startError);
+  };
+  child.on('error', e => {
+    if (closed) return;
+    const text = e.code === 'ENOENT' ? `${a.displayName} isn't installed (\`${bin}\` not found on PATH)` : `${bin} failed to start: ${e.message}`;
+    emit({ kind: 'turn_failed', vendor: a.id, name, text });
+    close(1, 'fleet: ' + text);
+  });
+  return code => close(code);
+}
+
+// Shared child wiring. onEvent(ev) is called for every normalized event; returns the child.
+function startSpawnChild(vendor, task, name, opts, onEvent, onClose) {
+  const a = adapterOf(vendor), vi = vendorInfo(vendor);
+  const ctx = { name, sessionId: null };
+  let run;
+  try { run = a.prepareRun ? a.prepareRun(opts, vi) : {}; }
+  catch (e) { die(e.message); }
+  if (run.cleanup) {
+    const cleanup = run.cleanup;
+    let cleaned = false;
+    run.cleanup = () => { if (!cleaned) { cleaned = true; cleanup(); } };
+  }
+  let built;
+  try { built = buildSpawnCommand(vendor, task, run.args ? { ...opts, ...run.args } : opts, vi); }
+  catch (e) { die(e.message); }
+  const spawnOpts = { stdio: ['pipe', 'pipe', 'pipe'] };
+  if (opts.cwd && !a.steps.some(([k]) => k === 'cwd')) spawnOpts.cwd = opts.cwd;
+  if (built.env) spawnOpts.env = { ...process.env, ...built.env };
+
+  let child;
+  try { child = spawn(built.cmd, built.args, spawnOpts); }
+  catch (e) { die(`cannot start ${vendor} worker: ${e.message}. Is '${built.cmd}' on PATH?`); }
+  if (child.stdin) {
+    child.stdin.on('error', () => { /* worker closed stdin early; exit code/stderr will explain */ });
+    if (built.stdin != null) { child.stdin.write(built.stdin); child.stdin.end(); }
+    else child.stdin.end(); // prompt went in argv: give the worker an immediate EOF
+  }
+  child.fleetRun = run; // the stop handler shares discovery and once-guarded cleanup
+
+  const state = { finalText: '', turnOk: false, sessionId: null };
+  const emit = (ev) => {
+    trackRunState(state, ev);
+    onEvent(ev);
+  };
+  // A pre-chosen id exists only once the vendor process has started; announce it on 'spawn', never for a child that
+  // could not start (missing CLI), or it would be recorded as a resumable session that was never created.
+  if (run.sessionId) child.once('spawn', () => { ctx.sessionId = run.sessionId; emit({ kind: 'session', vendor, name, sessionId: run.sessionId }); });
+  const find = () => {
+    if (!run.discover || ctx.sessionId) return;
+    const id = run.discover();
+    if (id) { ctx.sessionId = id; emit({ kind: 'session', vendor, name, sessionId: id }); }
+  };
+  const poll = run.discover ? setInterval(find, 250) : null;
+  const p = a.parser(vi);
+  let buf = '', out = '';
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => {
+    if (p.whole) { out += chunk; return; }
+    buf += chunk;
+    let nl;
+    while ((nl = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, nl); buf = buf.slice(nl + 1);
+      for (const ev of p.line(line, ctx)) emit(ev);
+    }
+  });
+  const stderrChunks = [];
+  child.stderr.on('data', (d) => stderrChunks.push(d));
+  child.on('close', childCloseHandler(child, a, built.cmd, name, emit, (code, startError) => {
+    let stderr = startError || Buffer.concat(stderrChunks).toString();
+    clearInterval(poll);
+    if (!startError) {
+      find();
+      if (p.whole) for (const ev of p.whole(out, code, ctx)) emit(ev);
+      else if (buf.trim()) for (const ev of p.line(buf, ctx)) emit(ev);
+      if (p.end) for (const ev of p.end(code, ctx)) emit(ev);
+    }
+    if (run.cleanup) run.cleanup();
+    if (!startError && a.cleanStderr) stderr = a.cleanStderr(stderr);
+    onClose(code, state, stderr, ctx);
+  }));
+  return child;
+}
+
+// Deliver a subagent's final result back to the spawner (the "result comes back" capability).
+async function routeResultBack(fromName, finalText, subagentName) {
+  if (!fromName || !finalText) return;
+  const reg = loadRegistry();
+  const back = reg[fromName];
+  if (!back) { process.stderr.write(c('yellow', `note: --from '${fromName}' is not registered; result not routed back.\n`)); return; }
+  try {
+    const a = adapterOf(back.vendor);
+    if (!a.deliver) throw new Error(`${back.vendor} sessions can't receive messages`);
+    await a.deliver(back, formatPayload(finalText, subagentName));
+    process.stdout.write(c('green', `↩ result routed back to ${vendorTag(back.vendor, fromName)}\n`));
+  } catch (e) {
+    process.stderr.write(c('red', `could not route result to ${fromName}: ${e.message}\n`));
+  }
+}
+
+// Optionally track a --keep spawn as a durable session (Codex only — a kept Codex thread is
+// reachable later via codex queue/resume; a Claude -p session, even kept, has no live inbox once
+// the process exits, so there is nothing to send to afterward).
+function trackKeptSpawn(vendor, name, state, opts) {
+  if (persistMode(opts) !== 'keep' || !adapterOf(vendor).keptReachable || !state.sessionId || !validName(name)) return;
+  try {
+    updateRegistry(reg => { reg[name] = { name, vendor, sessionId: state.sessionId, cwd: opts.cwd || process.cwd(), pid: null, lastSeen: nowStamp(), spawned: true }; });
+    process.stdout.write(c('dim', `(kept as ${vendorTag(vendor, name)} → fleet send ${name} "..." / fleet list)\n`));
+  } catch { /* non-fatal */ }
+}
+
+// What happens to a finished run's vendor session, by mode. Success + auto → delete it (the
+// "close when done" half). Anything that did not succeed keeps its session so `fleet resume` works.
+function finishSession(vendor, mode, ok, sessionId) {
+  // A vendor that always saves a session (Copilot) gets "ephemeral" by deleting it after the run.
+  if (mode === 'ephemeral' && sessionId && capsOf(vendor) && !capsOf(vendor).nativeEphemeral) deleteVendorSession(vendor, sessionId);
+  if (ok && mode === 'auto' && sessionId) return deleteVendorSession(vendor, sessionId) ? 'deleted' : 'delete-failed';
+  if (mode === 'ephemeral' || !sessionId) return 'none';
+  return ok ? 'kept' : 'resumable';
+}
+
+// Read one run log and work out where it stands. A resume appends a `_resume` marker to the same
+// file, so the current attempt is everything after the last `_meta`/`_resume`. A run with no end
+// record whose writer process is gone was killed from outside (kill -9, sleep, crash): "interrupted".
+function readRun(handle) {
+  let raw;
+  try { raw = fs.readFileSync(path.join(RUNS_DIR, `${handle}.jsonl`), 'utf8'); } catch { return null; }
+  const lines = raw.split('\n').filter(Boolean).map(l => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+  const meta = lines.find(l => l.kind === '_meta') || {};
+  let start = 0;
+  lines.forEach((l, i) => { if (l.kind === '_meta' || l.kind === '_resume') start = i; });
+  const current = lines.slice(start);
+  const end = current.find(l => l.kind === '_end') || null;
+  let sessionId = null, pid = null;
+  for (const l of lines) {
+    if (l.sessionId) sessionId = l.sessionId;
+  }
+  for (const l of current) if (l.pid) pid = l.pid;
+  let status = end ? end.status : (pidAlive(pid) ? 'running' : 'interrupted');
+  const acpRecord = current.filter(l => l.kind === '_acp').at(-1);
+  return { lines, meta, current, end, sessionId, pid, status, acp: !!current[0]?.acp, acpSocket: acpRecord?.socket, acpError: acpRecord?.error,
+    resumable: ['failed', 'stopped', 'interrupted'].includes(status) && !!sessionId && meta.persist !== 'ephemeral' };
+}
+
+function spawnForeground(vendor, task, name, opts) {
+  const mode = persistMode(opts);
+  // A persisted foreground run also gets a small run record, so an interrupted one can be resumed
+  // with `fleet resume <name>` the same way a background run can.
+  if (mode !== 'ephemeral') {
+    ensureRunsDir();
+    if (!opts.resumeId) fs.writeFileSync(path.join(RUNS_DIR, `${name}.jsonl`), JSON.stringify({ kind: '_meta', handle: name, vendor, task: task.slice(0, 2000), cwd: opts.cwd || process.cwd(), opts: spawnOptsForRecord(opts), persist: mode, bg: false, stream: capsOf(vendor).liveProgress, startedAt: nowStamp(), status: 'running' }) + '\n');
+    fs.appendFileSync(path.join(RUNS_DIR, `${name}.jsonl`), JSON.stringify({ kind: '_pid', pid: process.pid }) + '\n');
+  }
+  const record = (obj) => { if (mode !== 'ephemeral') { try { fs.appendFileSync(path.join(RUNS_DIR, `${name}.jsonl`), JSON.stringify(obj) + '\n'); } catch {} } };
+  startSpawnChild(vendor, task, name, opts,
+    (ev) => { renderEvent(ev); if (ev.kind === 'session' && ev.sessionId) record({ kind: '_session', sessionId: ev.sessionId }); },
+    async (code, state, stderr) => {
+      const tag = vendorTag(vendor, name);
+      const ok = state.turnOk && code === 0;
+      if (code !== 0) {
+        process.stderr.write(`${tag} ${c('red', `subagent exited ${code}`)}\n`);
+        const err = stderr.trim(); if (err) process.stderr.write(c('dim', err.slice(0, 400) + '\n'));
+      }
+      const fate = finishSession(vendor, mode, ok, state.sessionId);
+      record({ kind: '_end', code, turnOk: state.turnOk, finalText: state.finalText, sessionId: state.sessionId, endedAt: nowStamp(), status: ok ? 'done' : 'failed', session: fate, stderr: stderr.trim().slice(0, 400) });
+      if (fate === 'resumable') process.stderr.write(c('yellow', `↻ session saved — continue with: fleet resume ${name}\n`));
+      trackKeptSpawn(vendor, name, state, opts);
+      if (ok) await routeResultBack(opts.from, state.finalText, name);
+      process.exit(code || 0);
+    });
+}
+
+// The spawn options a resume needs to rebuild the same subagent.
+function spawnOptsForRecord(opts) {
+  const o = {};
+  for (const k of ['model', 'effort', 'sandbox', 'from', 'cwd', 'context']) if (opts[k]) o[k] = String(opts[k]);
+  if (opts.mcp !== undefined) o.mcp = [].concat(opts.mcp).join(',') || 'none';
+  if (opts.mcpConfig) o.mcpConfig = path.resolve(String(opts.mcpConfig));
+  return o;
+}
+
+// Background: detach, capture normalized events to ~/.fleet/runs/<handle>.jsonl for `fleet status`,
+// print the handle and return immediately. The child keeps running; its result routes back via --from.
+// `fleet spawn --bg` must return immediately while the subagent keeps running. But parsing the
+// child's stream requires a live process to read it, which would pin the parent. Resolve this by
+// re-exec'ing fleet itself as a DETACHED writer (`fleet _bgrun`) that owns the subagent and writes
+// the run file; the original command just prints the handle and exits. One extra process, fully
+// auditable (it is this same file), no daemon.
+function spawnBackground(vendor, task, name, opts) {
+  ensureRunsDir();
+  const acpOn = acpEnabled(vendor, vendorInfo(vendor));
+  const handle = name;
+  const runFile = path.join(RUNS_DIR, `${handle}.jsonl`);
+  // Seed the run file so `fleet status` works the instant we return.
+  if (!opts.resumeId) {
+    try { fs.writeFileSync(runFile, JSON.stringify({ kind: '_meta', handle, vendor, task: task.slice(0, 2000), cwd: opts.cwd || process.cwd(), opts: spawnOptsForRecord(opts), persist: persistMode(opts), bg: true, ...(acpOn ? { acp: true } : {}), stream: capsOf(vendor).liveProgress || acpOn, startedAt: nowStamp(), status: 'running' }) + '\n'); } catch {}
+  }
+
+  // Pass the full spawn spec to the detached writer via argv. Task goes on stdin-less argv safely
+  // because we re-exec our own binary with structured args (no shell).
+  const selfBin = process.argv[1];
+  const childArgs = [selfBin, '_bgrun', '--handle', handle, '--vendor', vendor, '--task', task, '--bg'];
+  for (const k of ['model', 'effort', 'cwd', 'from', 'sandbox', 'context']) if (opts[k]) childArgs.push('--' + k, String(opts[k]));
+  if (opts.mcp !== undefined) childArgs.push('--mcp', [].concat(opts.mcp).join(',') || 'none');
+  if (opts.mcpConfig) childArgs.push('--mcp-config', path.resolve(String(opts.mcpConfig)));
+  childArgs.push('--persist', persistMode(opts));
+  if (opts.resumeId) childArgs.push('--resume-id', opts.resumeId);
+  if (opts.runCwd) childArgs.push('--run-cwd', String(opts.runCwd));
+  const writer = spawn(process.execPath, childArgs, { detached: true, stdio: 'ignore' });
+  if (writer.pid !== undefined) fs.appendFileSync(runFile, JSON.stringify({ kind: '_pid', pid: writer.pid }) + '\n');
+  writer.on('error', (e) => die(`could not start background writer: ${e.message}`));
+  writer.unref();
+
+  process.stdout.write(`${c('green', '⬣ spawned (background)')} ${vendorTag(vendor, handle)}\n`);
+  process.stdout.write(c('dim', `   watch:    fleet status ${handle}\n   message:  ${acpOn ? `fleet send ${handle} "..."  (interrupts its current turn; --queue waits for the turn to end)` : capsOf(vendor).steerOwned ? `fleet send ${handle} "..."  (once it reports an address)` : `not supported for ${vendor} (fleet stop ${handle} && fleet resume ${handle} "...")`}\n   result:   ${opts.from ? 'routes back to ' + opts.from + ' on completion' : '(pass --from <me> to have it delivered back)'}\n`));
+  if (opts.from && fromUnreachable(loadRegistry()[opts.from])) process.stderr.write(c('yellow', `↳ note: results can't be pushed to '${opts.from}'; check with: fleet status ${handle}`) + '\n');
+  process.exit(0);
+}
+
+// The detached background writer: owns the subagent, writes normalized events to the run file,
+// registers it live for mid-run messaging, reaps on completion. Never writes to the terminal.
+function cmdBgRun(opts) {
+  const vendor = opts.vendor, handle = opts.handle, task = opts.task;
+  if (!vendor || !handle || !task) process.exit(1);
+  vendorInfo(vendor);
+  ensureRunsDir();
+  const runFile = path.join(RUNS_DIR, `${handle}.jsonl`);
+  const append = (obj) => { try { fs.appendFileSync(runFile, JSON.stringify(obj) + '\n'); } catch {} };
+  const a = adapterOf(vendor);
+  const liveAddress = a.liveAddress ? a.liveAddress() : null;
+
+  // childPid is the writer's own pid (process.pid): killing IT stops the subagent, because the
+  // vendor child is this process's child and dies with it. We record process.pid so `fleet stop`
+  // has a target even before the subagent reports its address.
+  const registerLive = (addr) => {
+    try {
+      updateRegistry(reg => {
+        reg[handle] = { name: handle, vendor, sessionId: addr.sessionId || null, cwd: opts.cwd || process.cwd(),
+          claudeSocket: addr.socket || null, claudeToken: addr.token || null, pid: process.pid, lastSeen: nowStamp(), spawned: true, running: true };
+      });
+      append({ kind: '_addr', vendor, sessionId: addr.sessionId || null, claudeSocket: addr.socket || null, pid: process.pid });
+    } catch {}
+  };
+
+  // Record our pid in the run meta immediately, so `fleet stop <handle>` works even before the
+  // subagent emits its first address event.
+  append({ kind: '_pid', pid: process.pid });
+  const acp = acpEnabled(vendor, vendorInfo(vendor));
+
+  // "Report whatever you have and stop": on SIGTERM (sent by `fleet stop`), flush the partial
+  // result captured so far, route it back via --from, mark the run stopped, then exit. Mirrors how
+  // Claude Code reports a stopped subagent's partial output rather than discarding it.
+  let lastState = { finalText: '', turnOk: false, sessionId: null };
+  let stopping = false;
+  const onStop = async () => {
+    if (stopping) return; stopping = true;
+    if (child && child.acpStop) await child.acpStop();
+    const run = child && child.fleetRun;
+    if (!lastState.sessionId && run && run.discover) lastState.sessionId = run.discover();
+    const mode = persistMode(opts); if (mode === 'ephemeral') finishSession(vendor, mode, false, lastState.sessionId);
+    if (run && run.cleanup) run.cleanup();
+    append({ kind: '_end', code: null, turnOk: lastState.turnOk, finalText: lastState.finalText, sessionId: lastState.sessionId, endedAt: nowStamp(), status: 'stopped', session: persistMode(opts) === 'ephemeral' ? 'none' : 'resumable', stderr: '' });
+    try { updateRegistry(reg => { if (!(reg[handle] && reg[handle].running)) return false; delete reg[handle]; }); } catch {}
+    if (lastState.finalText) await routeResultBack(opts.from, `[stopped mid-run] partial result:\n${lastState.finalText}`, handle);
+    process.exit(0);
+  };
+  let child = null;
+  process.on('SIGTERM', onStop);
+  process.on('SIGINT', onStop);
+
+  let addressed = false;
+  child = (acp ? startAcpChild : startSpawnChild)(vendor, task, handle, opts,
+    (ev) => {
+      append(ev);
+      // Keep lastState current so a SIGTERM stop can flush the partial result.
+      if (ev.kind === 'assistant_text' && ev.text) lastState.finalText = ev.text;
+      if (ev.kind === 'session' && ev.sessionId) lastState.sessionId = ev.sessionId;
+      // As soon as we know the subagent's address, register it live for mid-run messaging.
+      if (!addressed && liveAddress) {
+        const addr = liveAddress(ev);
+        if (addr) { addressed = true; registerLive(addr); }
+      }
+    },
+    async (code, state, stderr) => {
+      if (stopping) return; // a stop is already flushing; don't double-report
+      const ok = code === 0 && state.turnOk;
+      const mode = persistMode(opts);
+      const sessionId = state.sessionId || lastState.sessionId;
+      const fate = finishSession(vendor, mode, ok, sessionId);
+      append({ kind: '_end', code, turnOk: state.turnOk, finalText: state.finalText, sessionId, endedAt: nowStamp(), status: ok ? 'done' : 'failed', session: fate, stderr: stderr.trim().slice(0, 400) });
+      // Subagent is gone: drop the live registration unless --persist keep made it a durable Codex session.
+      try {
+        updateRegistry(reg => {
+          if (!(reg[handle] && reg[handle].running)) return false;
+          if (mode === 'keep' && a.keptReachable && sessionId) { reg[handle].running = false; delete reg[handle].claudeSocket; }
+          else delete reg[handle];
+        });
+      } catch {}
+      trackKeptSpawn(vendor, handle, state, opts);
+      if (ok) await routeResultBack(opts.from, state.finalText, handle);
+      process.exit(0);
+    });
+  if (acp) openRunSocket(handle, req => {
+    const mode = child.deliver(req.text, !!req.queue);
+    append({ kind: '_msg', at: nowStamp(), mode, text: req.text.slice(0, 500) });
+    return mode;
+  }).then(endpoint => append({ kind: '_acp', socket: endpoint.path, pid: process.pid }),
+    e => append({ kind: '_acp', socket: null, error: e.message }));
+}
+
+// ----------------------------------------------------------------------------
+// ACP transport — generic Agent Client Protocol client for --bg runs
+// ----------------------------------------------------------------------------
+const ACP_INTERRUPTED_NOTE = '[fleet] Your previous turn was interrupted by a new message before it finished. Read the message below, then carry on: finish the original task unless the message changes it.';
+function acpSocketPath(handle) { return path.join(RUNS_DIR, crypto.createHash('sha256').update(handle).digest('hex').slice(0, 16) + '.sock'); }
+function acpEnabled(vendor, vi) { const a = adapterOf(vendor); return !!a.acp && (!a.acp.feature || vi.on(a.acp.feature)); }
+function buildAcpCommand(vendor, opts, vi) {
+  const spec = spawnSpec(opts, vendor), a = adapterOf(vendor);
+  vi = vi || unknownVi(a);
+  const args = a.acp.head(vi);
+  for (const [key, fn] of a.steps) if (a.acp.steps.includes(key) && (ALWAYS_STEPS.has(key) || spec[key])) args.push(...fn(spec[key], spec, vi));
+  const built = { cmd: a.bin, args };
+  const env = adapterEnv(a, spec, vi);
+  if (env && Object.keys(env).length) built.env = { ...env };
+  built.spec = spec;
+  return built;
+}
+function acpClient(child, { onUpdate, onRequest, onClose }) {
+  let nextId = 1, buf = '', closed = false;
+  const pending = new Map();
+  const write = msg => child.stdin.write(JSON.stringify(msg) + '\n');
+  child.stdin.on('error', () => {});
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', chunk => {
+    buf += chunk;
+    let nl;
+    while ((nl = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, nl); buf = buf.slice(nl + 1);
+      let msg;
+      try { msg = JSON.parse(line); } catch { continue; }
+      if (!msg || typeof msg !== 'object' || Array.isArray(msg)) continue;
+      if (Object.hasOwn(msg, 'id')) {
+        if (Object.hasOwn(msg, 'method')) {
+          let r;
+          try { r = onRequest && onRequest(msg.method, msg.params); } catch {}
+          write(r !== undefined ? { jsonrpc: '2.0', id: msg.id, result: r } : { jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: 'Method not found' } });
+        } else if (msg.id != null && (Object.hasOwn(msg, 'result') || Object.hasOwn(msg, 'error'))) {
+          const p = pending.get(msg.id);
+          if (!p) continue;
+          pending.delete(msg.id);
+          if (Object.hasOwn(msg, 'error')) p.reject(new Error(msg.error?.message || 'acp error'));
+          else p.resolve(msg.result);
+        }
+      } else if (msg.method === 'session/update' && onUpdate) onUpdate(msg.params);
+    }
+  });
+  child.on('close', (code, signal) => {
+    closed = true;
+    for (const p of pending.values()) p.reject(new Error('agent exited'));
+    pending.clear();
+    if (onClose) onClose(code, signal);
+  });
+  return {
+    request(method, params) {
+      if (closed) return Promise.reject(new Error('agent exited'));
+      return new Promise((resolve, reject) => {
+        const id = nextId++;
+        pending.set(id, { resolve, reject });
+        try { write({ jsonrpc: '2.0', id, method, params }); }
+        catch (e) { pending.delete(id); reject(e); }
+      });
+    },
+    notify(method, params) { if (!closed) write({ jsonrpc: '2.0', method, params }); },
+  };
+}
+function flushAcpTurn(turn, base) {
+  const events = [];
+  if (turn.thought) events.push({ ...base, kind: 'reasoning', text: turn.thought });
+  if (turn.text) { events.push({ ...base, kind: 'assistant_text', text: turn.text }); turn.last = turn.text; }
+  turn.thought = ''; turn.text = '';
+  return events;
+}
+function normalizeAcpUpdate(u, turn, base) {
+  const update = u?.update;
+  if (!update) return [];
+  const kind = update.sessionUpdate;
+  if (kind === 'agent_message_chunk' && update.content?.type === 'text') {
+    if (!turn.cancelSent) turn.text += update.content.text || '';
+  } else if (kind === 'agent_thought_chunk' && update.content?.type === 'text') {
+    turn.thought += update.content.text || '';
+  } else if (kind === 'tool_call') {
+    const events = flushAcpTurn(turn, base), tool = update.kind || 'tool';
+    turn.tools.set(update.toolCallId, tool);
+    events.push({ ...base, kind: 'tool_begin', tool, text: String(update.rawInput?.command ?? update.title ?? '').slice(0, 120) });
+    if (['completed', 'failed'].includes(update.status)) {
+      events.push({ ...base, kind: 'tool_end', tool, ok: update.status === 'completed' });
+      turn.tools.delete(update.toolCallId);
+    }
+    return events;
+  } else if (kind === 'tool_call_update' && ['completed', 'failed'].includes(update.status)) {
+    const tool = turn.tools.get(update.toolCallId) || 'tool';
+    turn.tools.delete(update.toolCallId);
+    return [{ ...base, kind: 'tool_end', tool, ok: update.status === 'completed' }];
+  } else if (kind === 'usage_update' && update.cost?.currency === 'USD' && typeof update.cost.amount === 'number') turn.costUsd = update.cost.amount;
+  return [];
+}
+function trackRunState(state, ev) {
+  if (ev.kind === 'session' && ev.sessionId) state.sessionId = ev.sessionId;
+  if (ev.kind === 'assistant_text' && ev.text) state.finalText = ev.text;
+  if (ev.kind === 'turn_complete') { state.turnOk = true; if (ev.finalText) state.finalText = ev.finalText; }
+  if (ev.kind === 'turn_failed') state.turnOk = false;
+}
+function startAcpChild(vendor, task, name, opts, onEvent, onClose) {
+  const a = adapterOf(vendor), built = buildAcpCommand(vendor, opts, vendorInfo(vendor));
+  const spec = built.spec;
+  const spawnOpts = { stdio: ['pipe', 'pipe', 'pipe'] };
+  if (opts.cwd) spawnOpts.cwd = opts.cwd;
+  if (built.env) spawnOpts.env = { ...process.env, ...built.env };
+  let child;
+  try { child = spawn(built.cmd, built.args, spawnOpts); }
+  catch (e) { die(`cannot start ${vendor} worker: ${e.message}. Is '${built.cmd}' on PATH?`); }
+  const base = { vendor, name }, ctx = { name, sessionId: null }, state = { finalText: '', turnOk: false, sessionId: null };
+  const emit = ev => { trackRunState(state, ev); onEvent(ev); };
+  let phase = 'starting', turn = null, inFlight = null, steerTimer = null, exitTimer = null, closed = false, startupFailed = false, stopPromise = null;
+  const early = [], pending = [], steer = [], stderrChunks = [];
+  const flush = () => { if (turn) for (const ev of flushAcpTurn(turn, base)) emit(ev); };
+  let resolveClosed;
+  const whenClosed = new Promise(resolve => { resolveClosed = resolve; });
+  child.stderr.on('data', d => stderrChunks.push(d));
+  const endChild = () => {
+    if (closed || exitTimer) return;
+    child.stdin.end();
+    exitTimer = setTimeout(() => child.kill('SIGTERM'), 2000);
+  };
+  const client = acpClient(child, {
+    onUpdate: u => { if (turn && ['in-turn', 'stopping'].includes(phase)) for (const ev of normalizeAcpUpdate(u, turn, base)) emit(ev); },
+    onRequest: (method, params) => {
+      if (method !== 'session/request_permission') return undefined;
+      const options = params.options || [];
+      if (a.acp.permission) return { outcome: a.acp.permission(options, spec) };
+      return { outcome: { outcome: 'selected', optionId: (options.find(o => /^allow/.test(o.kind)) || options[0]).optionId } };
+    },
+    onClose: childCloseHandler(child, a, built.cmd, name, emit, (code, startError) => {
+      closed = true;
+      clearTimeout(steerTimer); clearTimeout(exitTimer);
+      flush();
+      if (startError) code = 1;
+      else if (!['closing', 'stopping'].includes(phase)) {
+        emit({ ...base, kind: 'turn_failed', text: phase === 'starting' ? 'ACP startup failed: agent exited ' + code : 'agent exited ' + code });
+        code = code === 0 ? 1 : (code ?? 1);
+      } else if (startupFailed) code = code === 0 ? 1 : (code ?? 1);
+      else code = 0;
+      let stderr = startError || Buffer.concat(stderrChunks).toString();
+      if (!startError && a.cleanStderr) stderr = a.cleanStderr(stderr);
+      resolveClosed();
+      onClose(code, state, stderr, ctx);
+    }),
+  });
+  const result = (res, err) => {
+    if (err) emit({ ...base, kind: 'turn_failed', text: err.message });
+    else if (res.stopReason === 'end_turn' && turn.last) emit({ ...base, kind: 'turn_complete', usage: res.usage || null, ...(turn.costUsd != null ? { costUsd: turn.costUsd } : {}), finalText: turn.last });
+    else emit({ ...base, kind: 'turn_failed', text: res.stopReason === 'end_turn' ? 'the agent returned an empty answer' : 'turn ended: ' + res.stopReason });
+  };
+  const sendSteer = (cancelled) => {
+    const text = (cancelled ? ACP_INTERRUPTED_NOTE + '\n\n' : '') + steer.join('\n\n');
+    steer.length = 0;
+    prompt(text);
+  };
+  const prompt = text => {
+    phase = 'in-turn';
+    turn = { text: '', thought: '', last: '', tools: new Map(), cancelSent: false, costUsd: null };
+    const active = turn;
+    inFlight = client.request('session/prompt', { sessionId: ctx.sessionId, prompt: [{ type: 'text', text }] });
+    const responded = (res, err) => {
+      if (closed || turn !== active) return;
+      clearTimeout(steerTimer); steerTimer = null;
+      flush();
+      if (phase === 'stopping') return;
+      if (steer.length) {
+        if (res?.stopReason !== 'cancelled') result(res, err);
+        sendSteer(res?.stopReason === 'cancelled');
+        return;
+      }
+      result(res, err);
+      if (pending.length) { const next = pending.join('\n\n'); pending.length = 0; prompt(next); }
+      else { phase = 'closing'; endChild(); }
+    };
+    inFlight.then(res => responded(res, null), err => responded(null, err));
+  };
+  (async () => {
+    try {
+      const init = await client.request('initialize', { protocolVersion: 1, clientCapabilities: {} });
+      if (phase !== 'starting' || closed) return;
+      if (init.protocolVersion !== 1) throw new Error('unsupported protocol version ' + init.protocolVersion);
+      const params = { cwd: path.resolve(opts.cwd || opts.runCwd || process.cwd()), mcpServers: [] };
+      const session = await client.request(opts.resumeId ? 'session/load' : 'session/new', opts.resumeId ? { sessionId: opts.resumeId, ...params } : params);
+      if (phase !== 'starting' || closed) return;
+      ctx.sessionId = opts.resumeId || session.sessionId;
+      emit({ ...base, kind: 'session', sessionId: ctx.sessionId });
+      let offered = Array.isArray(session?.configOptions) ? session.configOptions : null;
+      for (const { configId, value, flag } of (a.acp.configure ? a.acp.configure(spec, vendorInfo(vendor)) : [])) {
+        const what = `${flag || configId} ${value}`;
+        const opt = offered && offered.find(o => o && o.id === configId);
+        if (offered && !opt) throw new Error(`${what} can't be applied: this ${a.displayName} session offers no ${configId} setting`);
+        const values = opt && Array.isArray(opt.options) ? opt.options.map(o => o && o.value) : null;
+        if (values && !values.includes(value)) throw new Error(`${what} isn't available (choices: ${values.slice(0, 15).join(', ')}${values.length > 15 ? ', …' : ''})`);
+        const res = await client.request('session/set_config_option', { sessionId: ctx.sessionId, configId, value });
+        if (phase !== 'starting' || closed) return;
+        if (Array.isArray(res?.configOptions)) offered = res.configOptions;
+      }
+      prompt([task, ...early].join('\n\n'));
+    } catch (e) {
+      if (phase !== 'starting' || closed) return;
+      flush(); startupFailed = true;
+      emit({ ...base, kind: 'turn_failed', text: 'ACP startup failed: ' + e.message });
+      phase = 'closing'; endChild();
+    }
+  })();
+  return {
+    child, fleetRun: {},
+    deliver(payload, queue) {
+      if (closed || ['closing', 'stopping'].includes(phase)) throw new Error('ended');
+      if (queue) { pending.push(payload); return 'queued'; }
+      if (phase === 'starting') { early.push(payload); return 'idle'; }
+      steer.push(payload);
+      if (!turn.cancelSent) {
+        flush(); client.notify('session/cancel', { sessionId: ctx.sessionId }); turn.cancelSent = true;
+        steerTimer = setTimeout(() => { if (phase === 'in-turn' && steer.length) sendSteer(true); }, 10000);
+      }
+      return 'interrupted';
+    },
+    acpStop() {
+      if (stopPromise) return stopPromise;
+      if (closed) return whenClosed;
+      const wait = phase === 'in-turn' ? inFlight : null;
+      phase = 'stopping'; clearTimeout(steerTimer); flush();
+      pending.length = 0; steer.length = 0; early.length = 0;
+      if (wait && !turn.cancelSent) { client.notify('session/cancel', { sessionId: ctx.sessionId }); turn.cancelSent = true; }
+      stopPromise = (async () => {
+        let timer;
+        if (wait) await Promise.race([wait.catch(() => {}), new Promise(resolve => { timer = setTimeout(resolve, 3000); })]);
+        clearTimeout(timer); endChild(); await whenClosed;
+      })();
+      return stopPromise;
+    },
+  };
+}
+function openRunSocket(handle, onRequest) {
+  return new Promise((resolve, reject) => {
+    const sock = acpSocketPath(handle), limit = 1024 * 1024;
+    fs.rmSync(sock, { force: true });
+    const server = net.createServer(conn => {
+      let buf = '', bytes = 0, replied = false;
+      const reply = msg => { if (replied) return; replied = true; conn.end(JSON.stringify(msg) + '\n'); };
+      conn.setEncoding('utf8');
+      conn.setTimeout(5000, () => conn.destroy());
+      conn.on('error', () => {});
+      conn.on('data', chunk => {
+        if (replied) return;
+        bytes += Buffer.byteLength(chunk); buf += chunk;
+        if (bytes > limit) return reply({ ok: false, error: 'bad-request' });
+        const nl = buf.indexOf('\n');
+        if (nl < 0) return;
+        let req;
+        try { req = JSON.parse(buf.slice(0, nl)); } catch { return reply({ ok: false, error: 'bad-request' }); }
+        if (!req || req.op !== 'send' || typeof req.text !== 'string' || !req.text) return reply({ ok: false, error: 'bad-request' });
+        try { reply({ ok: true, delivered: onRequest(req) }); }
+        catch { reply({ ok: false, error: 'ended' }); }
+      });
+    });
+    server.on('error', reject);
+    const remove = () => fs.rmSync(sock, { force: true });
+    const prev = process.umask(0o077);
+    try {
+      server.listen(sock, () => {
+        fs.chmodSync(sock, 0o600);
+        process.on('exit', remove);
+        resolve({ path: sock, close() { server.close(); remove(); process.removeListener('exit', remove); } });
+      });
+    } finally { process.umask(prev); }
+  });
+}
+function deliverToRun(handle, payload, queue) {
+  return new Promise((resolve, reject) => {
+    let buf = '', settled = false;
+    const conn = net.connect(acpSocketPath(handle), () => conn.write(JSON.stringify({ op: 'send', text: payload, queue: !!queue }) + '\n'));
+    const fail = e => { if (settled) return; settled = true; conn.destroy(); reject(e); };
+    conn.setEncoding('utf8');
+    conn.setTimeout(5000, () => fail(new Error('timed out waiting for the run endpoint')));
+    conn.on('error', fail);
+    conn.on('data', chunk => {
+      if (settled) return;
+      buf += chunk;
+      const nl = buf.indexOf('\n');
+      if (nl < 0) return;
+      let reply;
+      try { reply = JSON.parse(buf.slice(0, nl)); } catch { return fail(new Error('invalid endpoint reply')); }
+      settled = true; conn.end(); resolve(reply);
+    });
+    conn.on('end', () => { if (!settled) fail(new Error('endpoint closed before confirming delivery')); });
+  });
+}
+
+// ----------------------------------------------------------------------------
+// stop — stop a running background subagent ("report whatever you have and stop")
+// ----------------------------------------------------------------------------
+// Sends SIGTERM to the detached writer process (recorded pid). Its SIGTERM handler flushes the
+// partial result, routes it back via --from, and marks the run 'stopped'. Killing the writer
+// also kills the vendor child (its direct child). This is stop, not interrupt: the compute ends.
+function cmdStop(args, opts) {
+  const handle = args[0] || opts.name;
+  if (!handle) die('stop requires a handle. Run: fleet status');
+  requireValidName(handle);
+  // Find the pid from the registry (live entry) or the run file (_pid/_addr line).
+  let pid = null;
+  const reg = loadRegistry();
+  if (reg[handle] && reg[handle].pid) pid = reg[handle].pid;
+  if (!pid) {
+    try {
+      const raw = fs.readFileSync(path.join(RUNS_DIR, `${handle}.jsonl`), 'utf8');
+      for (const l of raw.split('\n')) { try { const o = JSON.parse(l); if (o && o.pid) pid = o.pid; } catch {} }
+    } catch {}
+  }
+  if (!pid) die(`no running subagent '${handle}' with a known pid (already finished?). Run: fleet status ${handle}`);
+  try {
+    process.kill(pid, 'SIGTERM'); // the writer's handler flushes partial + reports back
+    process.stdout.write(c('yellow', `■ stop signal sent to ${vendorTag(reg[handle] ? reg[handle].vendor : ((readRun(handle) || {}).meta || {}).vendor || DEFAULT_VENDOR, handle)}`) + c('dim', ` (pid ${pid}) — it will report its partial result and exit.\n`));
+  } catch (e) {
+    if (e.code === 'ESRCH') { // process already gone
+      try { updateRegistry(r => { if (!r[handle]) return false; delete r[handle]; }); } catch {}
+      die(`subagent '${handle}' is not running (process ${pid} already exited).`, 0);
+    }
+    die(`could not stop '${handle}': ${e.message}`);
+  }
+}
+
+// Done-scene reaping: prune finished (done/failed/stopped) run files older than a grace window, so
+// results stay readable for a while but ~/.fleet/runs never grows without bound. Called at startup
+// of every fleet command — the daemonless equivalent of "cleaned when the session ends".
+const RUN_REAP_GRACE_MS = 60 * 60 * 1000; // 1 hour
+function reapFinishedRuns() {
+  let files;
+  try { files = fs.readdirSync(RUNS_DIR).filter(f => f.endsWith('.jsonl')); } catch { return; }
+  const nowMs = Date.now();
+  for (const f of files) {
+    const full = path.join(RUNS_DIR, f);
+    try {
+      const run = readRun(f.replace(/\.jsonl$/, ''));
+      if (!run || run.status === 'running') continue; // still running → keep
+      if (run.resumable) continue; // interrupted/failed/stopped with a saved session → keep until resumed or cleaned
+      const ageMs = nowMs - fs.statSync(full).mtimeMs;
+      if (ageMs > RUN_REAP_GRACE_MS) { fs.rmSync(full, { force: true }); fs.rmSync(acpSocketPath(f.replace(/\.jsonl$/, '')), { force: true }); }
+    } catch { /* ignore a single bad file */ }
+  }
+}
+
+// ----------------------------------------------------------------------------
+// workflow — deterministic multi-subagent orchestration, MIXED VENDOR
+// ----------------------------------------------------------------------------
+// Runs a user JS script with primitives injected: agent()/parallel()/pipeline()/log().
+// The differentiator vs a single-vendor orchestrator: agent(prompt, {vendor}) picks claude OR
+// codex per call, so one workflow can fan a task across both (Claude drafts, GPT critiques, etc.).
+// Zero-dep: the script runs via an async Function wrapper (no vm, no deps). Non-interactive subagents.
+
+// Promise wrapper around startSpawnChild: resolves with the subagent's final text (or null on failure).
+function agentRun(prompt, opts, hooks) {
+  opts = opts || {}; hooks = hooks || {};
+  const vendor = opts.vendor || DEFAULT_VENDOR;
+  const spawnOpts = {
+    model: opts.model, effort: opts.effort, context: opts.context, mcp: opts.mcp, mcpConfig: opts.mcpConfig,
+    sandbox: opts.sandbox === 'workspace-write' ? 'workspace-write' : 'read-only', // workflows default read-only
+    cwd: opts.cwd, bg: false, persist: hooks.persist || 'ephemeral', resumeId: hooks.resumeId,
+  };
+  const label = opts.label || `${vendor}:wf`;
+  return new Promise((resolve) => {
+    let done = false;
+    startSpawnChild(vendor, String(prompt), label, spawnOpts,
+      (ev) => {
+        if (ev.kind === 'session' && ev.sessionId && hooks.onSession) hooks.onSession(ev.sessionId);
+        if (ev.kind === 'tool_begin' || ev.kind === 'turn_failed') process.stderr.write(c('dim', `  ${vendorTag(vendor, label)} ${ev.kind === 'turn_failed' ? 'failed: ' + (ev.text || '') : '⚙ ' + (ev.tool || '')}\n`));
+      },
+      (code, state) => {
+        if (done) return; done = true;
+        const ok = state.turnOk && code === 0;
+        if (spawnOpts.persist === 'ephemeral') finishSession(vendor, 'ephemeral', ok, state.sessionId);
+        resolve({ ok, text: ok ? state.finalText : null, sessionId: state.sessionId, vendor });
+      });
+  });
+}
+
+// Stable identity for one agent() call, so a re-run of the script can recognise it. The hash covers
+// everything that changes what the agent does; the counter separates identical calls in one run.
+function workflowCallHash(prompt, o) {
+  const spec = { prompt: String(prompt), vendor: o.vendor || DEFAULT_VENDOR, model: o.model || null, effort: o.effort || null,
+    sandbox: o.sandbox === 'workspace-write' ? 'workspace-write' : 'read-only', cwd: o.cwd || null };
+  if (o.context && o.context !== 'long') spec.context = o.context;
+  if (o.mcp !== undefined) spec.mcp = [].concat(o.mcp).map(String);
+  if (o.mcpConfig) spec.mcpConfig = path.resolve(String(o.mcpConfig));
+  return crypto.createHash('sha256').update(JSON.stringify(spec)).digest('hex').slice(0, 16);
+}
+
+// Concurrency-capped parallel: run thunks, at most `cap` at once. Barrier — awaits all. A thunk that
+// throws resolves to null (never rejects the whole batch), matching the Workflow tool's semantics.
+async function wfParallel(thunks, cap) {
+  cap = cap || 6;
+  const results = new Array(thunks.length);
+  let i = 0;
+  async function worker() {
+    while (i < thunks.length) {
+      const idx = i++;
+      try { results[idx] = await thunks[idx](); } catch { results[idx] = null; }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(cap, thunks.length) }, worker));
+  return results;
+}
+
+// Pipeline: each item flows through all stages independently (no barrier between stages). A stage
+// that throws drops that item to null and skips its remaining stages. Returns one result per item.
+async function wfPipeline(items, stages, cap) {
+  return wfParallel(items.map((item, idx) => async () => {
+    let v = item;
+    for (const stage of stages) { if (v === null) return null; try { v = await stage(v, item, idx); } catch { return null; } }
+    return v;
+  }), cap);
+}
+
+const WF_RUNS_DIR = path.join(FLEET_DIR, 'wf-runs'); // native per-run logs (no external wrapper needed)
+function ensureWfRunsDir() { ensureDirs(); fs.mkdirSync(WF_RUNS_DIR, { recursive: true, mode: 0o700 }); try { fs.chmodSync(WF_RUNS_DIR, 0o700); } catch {} }
+
+// Workflow runs behave like an `auto` agent: while unfinished, each agent runs persisted and the
+// journal records its session and output, so `fleet resume <run-id>` can re-run the script and skip
+// what is already done. On success the journal and any leftover agent sessions are deleted.
+function readWorkflowRun(runId) {
+  const dir = path.join(WF_RUNS_DIR, runId);
+  let meta;
+  try { meta = JSON.parse(fs.readFileSync(path.join(dir, 'meta.json'), 'utf8')); } catch { return null; }
+  const journal = [];
+  try { for (const l of fs.readFileSync(path.join(dir, 'journal.jsonl'), 'utf8').split('\n')) { if (l) { try { journal.push(JSON.parse(l)); } catch {} } } } catch {}
+  let status = meta.status;
+  if (status === 'running' && !pidAlive(meta.pid)) status = 'interrupted';
+  // Runs from before resumable workflows have no persist mode and no journal: show them, never resume them.
+  if (!meta.persist) meta.persist = 'legacy';
+  const resumable = ['failed', 'interrupted'].includes(status) && (meta.persist === 'auto' || meta.persist === 'keep');
+  return { dir, meta, journal, status, resumable };
+}
+
+async function cmdWorkflow(args, opts) {
+  const scriptPath = args[0] || opts.script;
+  if (!scriptPath) die('workflow requires a script path: fleet workflow <script.js> [--args <json>]');
+  const cap = opts.cap ? Math.max(1, Number(opts.cap)) : 6;
+  let wfArgs = {};
+  if (opts.args) { try { wfArgs = JSON.parse(opts.args); } catch { die('--args must be valid JSON'); } }
+  const persist = opts.noLog ? 'ephemeral' : (opts.persist || 'auto');
+  if (!['ephemeral', 'auto', 'keep'].includes(persist)) die(`invalid --persist '${persist}': use ephemeral, auto or keep`);
+  const base = (path.basename(scriptPath).replace(/\.[^.]*$/, '')).replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 40) || 'wf';
+  let runId = `${base}-${nowStamp().replace(/[:.]/g, '-')}`;
+  if (opts.name) {
+    requireValidName(opts.name, 'run');
+    runId = opts.name;
+    const prev = readWorkflowRun(runId);
+    if (prev && prev.status === 'running') die(`workflow '${runId}' is already running (pid ${prev.meta.pid}).`);
+    if (prev && prev.resumable) die(`workflow '${runId}' was ${prev.status}. Continue it with: fleet resume ${runId}   (or fleet clean ${runId} to start over)`);
+    if (prev) die(`workflow '${runId}' already exists (${prev.status}). Use another --name, or fleet clean ${runId}.`);
+  }
+  return runWorkflow({ scriptPath: path.resolve(scriptPath), wfArgs, cap, runId, persist, journal: [] });
+}
+
+async function runWorkflow({ scriptPath, wfArgs, cap, runId, persist, journal }) {
+  let src;
+  try { src = fs.readFileSync(scriptPath, 'utf8'); } catch (e) { die(`cannot read workflow script: ${e.message}`); }
+  const durable = persist !== 'ephemeral';
+  const runDir = path.join(WF_RUNS_DIR, runId);
+  ensureWfRunsDir();
+  fs.mkdirSync(runDir, { recursive: true, mode: 0o700 });
+  const writeMeta = (extra) => fs.writeFileSync(path.join(runDir, 'meta.json'), JSON.stringify({ runId, script: scriptPath, args: wfArgs, cap, persist, pid: process.pid, ...extra }, null, 2));
+  writeMeta({ startedAt: nowStamp(), status: 'running' });
+  const appendEvent = (obj) => { try { fs.appendFileSync(path.join(runDir, 'events.jsonl'), JSON.stringify({ at: nowStamp(), ...obj }) + '\n'); } catch {} };
+  const appendJournal = (obj) => { if (durable) { try { fs.appendFileSync(path.join(runDir, 'journal.jsonl'), JSON.stringify(obj) + '\n'); } catch {} } };
+
+  // What the previous attempt(s) left behind, by call key.
+  const doneMap = new Map(), sessionMap = new Map();
+  for (const r of journal) {
+    if (r.kind === 'call_session') sessionMap.set(r.key, { sessionId: r.sessionId, vendor: r.vendor });
+    if (r.kind === 'call_done' && r.ok) doneMap.set(r.key, r.output);
+  }
+  const seen = new Map();
+  let cached = 0, resumed = 0, fresh = 0;
+
+  const agent = async (prompt, o) => {
+    o = o || {};
+    const h = workflowCallHash(prompt, o);
+    const n = (seen.get(h) || 0) + 1; seen.set(h, n);
+    const key = `${h}#${n}`;
+    const vendor = o.vendor || DEFAULT_VENDOR;
+    if (!capsOf(vendor)) throw new Error(`unknown vendor '${vendor}': use ${listOr(Object.keys(ADAPTERS))}`);
+    if (o.context && !['long', 'default'].includes(o.context)) throw new Error(`invalid context '${o.context}': use long or default`);
+    if (o.mcp !== undefined && !Array.isArray(o.mcp) && typeof o.mcp !== 'string') throw new Error("mcp must be a list of server names, e.g. mcp: ['a', 'b'] (or [] for none)");
+    try { mcpSelection(o, ADAPTERS[vendor]); } catch (e) { process.stderr.write(c('red', `  ${o.label || vendor}: ${e.message}`) + '\n'); throw e; }
+    vendorInfo(vendor); warnUntested(vendor);
+    const unsupported = unsupportedParam(vendor, o);
+    if (unsupported) {
+      const r = paramRefusal(vendor, unsupported);
+      process.stderr.write(c('red', `  ${o.label || vendor}: ${r.head}`) + '\n'); // visible even when parallel() turns it into null
+      throw new Error(`${r.head} ${r.hint.trim()}`);
+    }
+    const bad = adapterCheck(vendor, { ...o, sandbox: o.sandbox === 'workspace-write' ? 'workspace-write' : 'read-only' });
+    if (bad) {
+      process.stderr.write(c('red', `  ${o.label || vendor}: ${bad.head}`) + '\n');
+      throw new Error(`${bad.head} ${(bad.hint || '').trim()}`);
+    }
+    if (durable && doneMap.has(key)) {
+      cached++;
+      appendEvent({ kind: 'agent_cached', key, label: o.label || null, vendor });
+      process.stderr.write(c('dim', `  ↺ ${o.label || key} (saved result)\n`));
+      return doneMap.get(key);
+    }
+    const prev = durable ? sessionMap.get(key) : null;
+    let resumeId = prev && prev.sessionId ? prev.sessionId : undefined;
+    if (resumeId && sessionMissing(vendor, resumeId)) { process.stderr.write(c('dim', `  ${o.label || key}: saved ${adapterOf(vendor).displayName} session is gone — running fresh\n`)); resumeId = undefined; }
+    if (resumeId) { resumed++; process.stderr.write(c('yellow', `  ↻ ${o.label || key} resuming session ${resumeId}\n`)); } else fresh++;
+    appendEvent({ kind: resumeId ? 'agent_resume' : 'agent_start', key, label: o.label || null, vendor, model: o.model || null });
+    const runPrompt = resumeId ? 'You were interrupted before finishing. Continue the original task from where you left off and give your final answer.' : prompt;
+    const res = await agentRun(runPrompt, o, {
+      persist: durable ? 'auto' : 'ephemeral', resumeId,
+      onSession: (sid) => { appendJournal({ kind: 'call_session', key, vendor, sessionId: sid }); sessionMap.set(key, { sessionId: sid, vendor }); },
+    });
+    appendEvent({ kind: 'agent_done', key, label: o.label || null, vendor, ok: res.ok, textLen: res.text ? res.text.length : 0 });
+    if (res.ok) {
+      appendJournal({ kind: 'call_done', key, ok: true, output: res.text, sessionId: res.sessionId });
+      doneMap.set(key, res.text);
+      if (durable && res.sessionId) deleteVendorSession(vendor, res.sessionId); // auto: succeeded → session no longer needed
+    }
+    return res.text;
+  };
+  const parallel = (thunks) => wfParallel(thunks, cap);
+  const pipeline = (items, ...stages) => wfPipeline(items, stages, cap);
+  const log = (m) => { process.stderr.write(c('dim', `[wf] ${m}\n`)); appendEvent({ kind: 'log', message: String(m) }); };
+
+  process.stderr.write(c('bold', `running workflow ${path.basename(scriptPath)} (concurrency ${cap}, ${persist})`) + c('dim', ` — run id: ${runId}`) + '\n');
+  let result, failed = null;
+  try {
+    const fn = new Function('agent', 'parallel', 'pipeline', 'log', 'args',
+      `"use strict"; return (async () => {\n${src}\n})();`);
+    result = await fn(agent, parallel, pipeline, log, wfArgs);
+  } catch (e) {
+    failed = e && e.message ? e.message : String(e);
+  }
+  if (result !== undefined) fs.writeFileSync(path.join(runDir, 'output.json'), typeof result === 'string' ? result : JSON.stringify(result, null, 2));
+  const counts = { cached, resumed, fresh };
+  if (failed) {
+    writeMeta({ endedAt: nowStamp(), status: 'failed', error: failed, counts });
+    die(`workflow error: ${failed}${durable ? `\n↻ resumable — continue with: fleet resume ${runId}` : ''}`);
+  }
+  // Success. auto: drop the journal and any agent sessions still saved (agents that failed and were
+  // left as null by the script). keep: leave everything.
+  if (persist === 'auto') {
+    let swept = 0;
+    for (const [key, ss] of sessionMap) if (!doneMap.has(key) && ss.sessionId && deleteVendorSession(ss.vendor, ss.sessionId)) swept++;
+    fs.rmSync(path.join(runDir, 'journal.jsonl'), { force: true });
+    if (swept) process.stderr.write(c('dim', `  cleaned ${swept} leftover agent session(s)\n`));
+  }
+  writeMeta({ endedAt: nowStamp(), status: 'done', counts });
+  if (result !== undefined) process.stdout.write((typeof result === 'string' ? result : JSON.stringify(result, null, 2)) + '\n');
+  process.stderr.write(c('green', `✓ workflow done → ${runDir}`) + c('dim', `  (${fresh} run, ${resumed} resumed, ${cached} from saved results)`) + '\n');
+}
+
+function resumeWorkflow(runId) {
+  const run = readWorkflowRun(runId);
+  if (run.status === 'running') die(`workflow '${runId}' is still running (pid ${run.meta.pid}).`);
+  if (run.status === 'done') die(`workflow '${runId}' already finished successfully — nothing to resume.`);
+  if (!run.resumable) die(`workflow '${runId}' cannot be resumed (${run.meta.persist === 'legacy' ? 'it predates resumable workflows — re-run it' : 'it was ephemeral'}).`);
+  process.stderr.write(c('yellow', `↻ resuming workflow ${runId}: ${run.journal.filter(r => r.kind === 'call_done').length} saved result(s)\n`));
+  return runWorkflow({ scriptPath: run.meta.script, wfArgs: run.meta.args || {}, cap: run.meta.cap || 6, runId, persist: run.meta.persist, journal: run.journal });
+}
+
+function cleanWorkflow(runId) {
+  const run = readWorkflowRun(runId);
+  if (!run) return false;
+  if (run.status === 'running') { process.stderr.write(c('yellow', `skip '${runId}': still running\n`)); return true; }
+  let n = 0;
+  const done = new Set(run.journal.filter(r => r.kind === 'call_done').map(r => r.key));
+  for (const r of run.journal) if (r.kind === 'call_session' && !done.has(r.key) && deleteVendorSession(r.vendor, r.sessionId)) n++;
+  fs.rmSync(run.dir, { recursive: true, force: true });
+  process.stdout.write(c('green', `✓ cleaned workflow ${runId}`) + c('dim', n ? ` + ${n} agent session(s) deleted` : '') + '\n');
+  return true;
+}
+
+function listWorkflowRuns() {
+  try { return fs.readdirSync(WF_RUNS_DIR).filter(d => fs.existsSync(path.join(WF_RUNS_DIR, d, 'meta.json'))); } catch { return []; }
+}
+
+// ----------------------------------------------------------------------------
+// status — show a background subagent's progress (reads its run file)
+// ----------------------------------------------------------------------------
+function dashboardRuns() {
+  const rows = [];
+  for (const name of listWorkflowRuns()) {
+    if (!validName(name)) continue;
+    const run = readWorkflowRun(name);
+    if (run) rows.push({ name, vendor: 'workflow', status: run.status, resumable: run.resumable, task: run.meta.script });
+  }
+  let handles = [];
+  try { handles = fs.readdirSync(RUNS_DIR).filter(f => f.endsWith('.jsonl')).map(f => f.slice(0, -6)); } catch {}
+  for (const name of handles) {
+    if (!validName(name)) continue;
+    const run = readRun(name);
+    if (run) rows.push({ name, vendor: run.meta.vendor, status: run.status, resumable: run.resumable, task: run.meta.task });
+  }
+  return rows;
+}
+
+// fleet mcp list [--vendor v]: the server names each vendor's --mcp accepts without a file. Names only, never definitions.
+function cmdMcp(args, opts) {
+  if (args[0] !== 'list') die("usage: fleet mcp list [--vendor <v>]");
+  if (opts.vendor && !ADAPTERS[opts.vendor]) die(`unknown vendor '${opts.vendor}': use ${listOr(Object.keys(ADAPTERS))}`);
+  const cwd = opts.cwd || process.cwd();
+  let failed = false;
+  for (const a of opts.vendor ? [ADAPTERS[opts.vendor]] : Object.values(ADAPTERS)) {
+    let line;
+    if (!a.mcpNames) line = c('gray', "not supported (--mcp is refused)");
+    else try { line = a.mcpNames(cwd).sort().join(', ') || c('gray', 'none'); } catch (e) { failed = true; line = c('red', e.message); }
+    process.stdout.write(`${a.id}: ${line}\n`);
+  }
+  if (failed) process.exitCode = 1;
+}
+
+function cmdDoctor() {
+  const result = { platform: process.platform, node: process.versions.node, dataDirectory: FLEET_DIR, vendors: {} };
+  for (const a of Object.values(ADAPTERS)) {
+    const vendor = a.id;
+    const vi = vendorInfo(vendor);
+    const info = vi.installed ? { version: vi.rawVersion.trim() } : { available: false };
+    result.vendors[vendor] = { ...info, installed: vi.version, tested: vi.tested, status: vi.status, ...capsOf(vendor),
+      features: Object.entries(vi.features).map(([id, f]) => ({ id, ...f })) };
+  }
+  result.featureOverrides = featureOverrides(parseFeatureOverrides(process.env.FLEET_FEATURES));
+  result.notes = [
+    'Messaging requires vendor support for the configured socket or queue channel.',
+    'ACP background agents: fleet send interrupts the current turn (the agent is told so); --queue waits for the turn to end. The per-run socket has no token; the 0700 runs directory is the access boundary.',
+    'Vendor permission modes have different guarantees; workflow scripts run with your user permissions.',
+    ...Object.values(ADAPTERS).flatMap(a => a.text && a.text.doctor || []),
+    'FLEET_FEATURES=<id>=on|off[,...] overrides a detected vendor feature (see features[] per vendor).',
+    "Exit code 3 means the vendor can't do what was asked; nothing was done.",
+  ];
+  process.stdout.write(JSON.stringify(result, null, 2) + '\n');
+}
+
+function cmdStatus(args, opts) {
+  const handle = args[0] || opts.name;
+  if (!handle) {
+    // No handle → list all known runs with their state.
+    let runs = [];
+    try { runs = fs.readdirSync(RUNS_DIR).filter(f => f.endsWith('.jsonl')).map(f => f.replace(/\.jsonl$/, '')); } catch {}
+    const wfs = listWorkflowRuns();
+    if (!runs.length && !wfs.length) { process.stdout.write(c('gray', 'no runs. Start one: fleet spawn <vendor> "task" --bg\n')); return; }
+    for (const id of wfs) {
+      const w = readWorkflowRun(id); if (!w) continue;
+      const hint = w.resumable ? c('yellow', `  ↻ fleet resume ${id}`) : '';
+      process.stdout.write(`  • ${id}  ${statusLabel(w.status)}${c('dim', '  workflow ' + w.meta.persist)}${hint}\n`);
+    }
+    if (!runs.length) return;
+    process.stdout.write(c('bold', 'runs:\n'));
+    for (const h of runs) {
+      const r = readRun(h); if (!r) continue;
+      const hint = r.resumable ? c('yellow', `  ↻ fleet resume ${h}`) : '';
+      process.stdout.write(`  • ${h}  ${statusLabel(r.status)}${c('dim', '  ' + (r.meta.persist || 'ephemeral'))}${hint}\n`);
+    }
+    return;
+  }
+  requireValidName(handle);
+  if (!fs.existsSync(path.join(RUNS_DIR, `${handle}.jsonl`))) {
+    const w = readWorkflowRun(handle);
+    if (w) {
+      const done = w.journal.filter(r => r.kind === 'call_done').length;
+      const started = new Set(w.journal.filter(r => r.kind === 'call_session').map(r => r.key)).size;
+      process.stdout.write(`${c('bold', handle)} ${statusLabel(w.status)}${c('dim', '  workflow ' + w.meta.persist + '  — ' + w.meta.script)}\n`);
+      if (w.status !== 'done') process.stdout.write(c('dim', `   agents: ${done} finished and saved, ${Math.max(0, started - done)} started but unfinished\n`));
+      if (w.meta.counts) process.stdout.write(c('dim', `   last attempt: ${w.meta.counts.fresh} run, ${w.meta.counts.resumed} resumed, ${w.meta.counts.cached} from saved results\n`));
+      if (w.meta.error) process.stdout.write(c('red', `   error: ${w.meta.error}\n`));
+      if (w.resumable) process.stdout.write(c('yellow', `↻ resumable — continue with: fleet resume ${handle}\n`));
+      if (w.status === 'done' && fs.existsSync(path.join(w.dir, 'output.json'))) process.stdout.write(c('dim', `   output: ${path.join(w.dir, 'output.json')}\n`));
+      return;
+    }
+  }
+  const run = readRun(handle);
+  if (!run) die(`no run named '${handle}'. Run: fleet status`);
+  const { lines, meta, current, status } = run;
+  const end = run.end;
+  const tag = vendorTag(meta.vendor || DEFAULT_VENDOR, handle);
+  process.stdout.write(`${tag} ${statusLabel(status)}${c('dim', '  [' + (meta.persist || 'ephemeral') + ']')}${meta.task ? c('dim', '  — ' + meta.task.slice(0, 200)) : ''}\n`);
+
+  if (opts.json) { process.stdout.write(JSON.stringify(lines, null, 2) + '\n'); return; }
+
+  // Show the meaningful event trail of the current attempt (skip internal _meta/_addr).
+  const events = current.filter(l => l.kind && !l.kind.startsWith('_'));
+  const show = opts.full ? events : events.slice(-12);
+  if (events.length > show.length) process.stdout.write(c('dim', `   … ${events.length - show.length} earlier events (use --full)\n`));
+  for (const ev of show) renderEvent(ev);
+  if (status === 'running' && run.acpSocket) process.stdout.write(c('dim', `   (accepts messages: fleet send ${handle} "..." interrupts the current turn; --queue waits for it to end)\n`));
+  if (end) {
+    if (end.finalText) process.stdout.write(c('bold', '\nresult: ') + end.finalText.slice(0, 500) + '\n');
+    if (end.status === 'failed' && end.stderr) process.stderr.write(c('red', 'stderr: ') + end.stderr + '\n');
+    if (end.session === 'deleted') process.stdout.write(c('dim', '   (vendor session deleted after success)\n'));
+  } else if (status === 'running') {
+    if (meta.stream === false || (meta.stream === undefined && !adapterOf(meta.vendor).caps.liveProgress)) process.stdout.write(c('dim', adapterOf(meta.vendor).text.noProgress));
+    else process.stdout.write(c('dim', `   (still running — re-run 'fleet status ${handle}' to refresh)\n`));
+  }
+  if (run.resumable) process.stdout.write(c('yellow', `↻ resumable — continue with: fleet resume ${handle} ["extra instructions"]\n`));
+  else if (['failed', 'stopped', 'interrupted'].includes(status)) process.stdout.write(c('dim', `   (not resumable: ${meta.persist === 'ephemeral' || !meta.persist ? 'it was ephemeral' : 'no session id was recorded'})\n`));
+}
+
+function statusLabel(status) {
+  const col = { done: 'green', failed: 'red', stopped: 'yellow', interrupted: 'yellow', running: 'yellow' }[status] || 'gray';
+  return c(col, '● ' + status);
+}
+
+// ----------------------------------------------------------------------------
+// resume — continue an interrupted/failed/stopped subagent in its saved session
+// ----------------------------------------------------------------------------
+// Re-runs the same vendor with `--resume <id>` (Claude) / `exec resume <id>` (Codex), so the agent
+// keeps everything it did so far. The default prompt asks it to carry on; pass your own to steer it.
+// Runs in the background if the original was --bg, otherwise in the foreground. The run keeps its
+// mode, so an `auto` run still deletes its session once this attempt succeeds.
+function cmdResume(args, opts) {
+  const handle = args[0] || opts.name;
+  if (!handle) die('resume requires a handle. Run: fleet status');
+  requireValidName(handle);
+  if (!fs.existsSync(path.join(RUNS_DIR, `${handle}.jsonl`)) && readWorkflowRun(handle)) return resumeWorkflow(handle);
+  const run = readRun(handle);
+  if (!run) die(`no run named '${handle}'. Ephemeral spawns (the foreground default) save nothing, so they cannot be resumed — spawn with --persist auto to make a run resumable. Run: fleet status`);
+  if (run.status === 'running') die(`'${handle}' is still running (pid ${run.pid}). Use fleet status ${handle} or fleet stop ${handle}.`);
+  if (run.status === 'done') die(`'${handle}' already finished successfully — nothing to resume.`);
+  if (!run.resumable) die(`'${handle}' cannot be resumed: ${run.meta.persist === 'ephemeral' ? 'it was ephemeral (nothing was saved). Re-run it, adding --persist auto next time' : 'no session id was recorded before it stopped'}.`);
+  const vendor = run.meta.vendor;
+  // Check adapters that could silently start an empty session when a saved session is gone.
+  if (sessionMissing(vendor, run.sessionId)) die(`'${handle}' cannot be resumed: ${adapterOf(vendor).text.sessionGone(run.sessionId)}. Start over with: fleet clean ${handle} && fleet spawn ${vendor} "<task>" --name ${handle}`);
+  const saved = run.meta.opts || {};
+  const prompt = args.slice(1).join(' ') || opts.task ||
+    'You were interrupted before finishing. Continue the original task from where you left off and give your final answer.';
+  const merged = { ...saved, ...pick(opts, ['model', 'effort', 'sandbox', 'from', 'cwd', 'context', 'mcp', 'mcpConfig']), persist: run.meta.persist, resumeId: run.sessionId, name: handle };
+  if (run.meta.cwd) merged.runCwd = run.meta.cwd;
+  contextOf(merged);
+  vendorInfo(vendor); warnUntested(vendor);
+  const unsupported = unsupportedParam(vendor, merged);
+  if (unsupported) refuse(unsupported, { vendor });
+  const bg = !(opts.fg || !run.meta.bg);
+  const bad = adapterCheck(vendor, { ...merged, bg }); if (bad) refuseWith(bad);
+  if (merged.cwd) merged.cwd = String(merged.cwd);
+  fs.appendFileSync(path.join(RUNS_DIR, `${handle}.jsonl`), JSON.stringify({ kind: '_resume', at: nowStamp(), sessionId: run.sessionId, prompt: prompt.slice(0, 500), acp: bg && acpEnabled(vendor, vendorInfo(vendor)) }) + '\n');
+  process.stderr.write(c('yellow', `↻ resuming ${vendorTag(vendor, handle)} in session ${run.sessionId}\n`));
+  if (!bg) return spawnForeground(vendor, prompt, handle, merged);
+  return spawnBackground(vendor, prompt, handle, merged);
+}
+
+function pick(o, keys) { const r = {}; for (const k of keys) if (o[k] !== undefined && o[k] !== true) r[k] = o[k]; return r; }
+
+// ----------------------------------------------------------------------------
+// clean — close finished runs and delete their saved vendor sessions
+// ----------------------------------------------------------------------------
+// For the runs you are done with: removes fleet's run log and, if a vendor session is still saved
+// (keep / interrupted / failed / stopped), deletes that too so it stops showing in resume lists.
+// Never touches a running subagent.
+function cmdClean(args, opts) {
+  let handles = args.length ? args : [];
+  if (!handles.length && !opts.all) die('clean requires a handle, or --all for every finished run.');
+  if (opts.all) { try { handles = fs.readdirSync(RUNS_DIR).filter(f => f.endsWith('.jsonl')).map(f => f.replace(/\.jsonl$/, '')); } catch { handles = []; } handles = handles.concat(listWorkflowRuns()); }
+  let n = 0;
+  for (const h of handles) {
+    if (!validName(h)) { process.stderr.write(c('red', `skip invalid name '${h}'\n`)); continue; }
+    if (!fs.existsSync(path.join(RUNS_DIR, `${h}.jsonl`)) && cleanWorkflow(h)) { n++; continue; }
+    const run = readRun(h);
+    if (!run) { process.stderr.write(c('dim', `skip '${h}': no such run\n`)); continue; }
+    if (run.status === 'running') { process.stderr.write(c('yellow', `skip '${h}': still running (fleet stop ${h} first)\n`)); continue; }
+    const vendor = run.meta.vendor;
+    const sessionGone = run.end && run.end.session === 'deleted';
+    let note = '';
+    if (run.sessionId && !sessionGone && run.meta.persist !== 'ephemeral') note = deleteVendorSession(vendor, run.sessionId) ? ' + vendor session deleted' : ' (vendor session not found)';
+    fs.rmSync(path.join(RUNS_DIR, `${h}.jsonl`), { force: true });
+    fs.rmSync(acpSocketPath(h), { force: true });
+    try { updateRegistry(reg => { if (!(reg[h] && reg[h].spawned)) return false; delete reg[h]; }); } catch {}
+    process.stdout.write(c('green', `✓ cleaned ${h}`) + c('dim', note) + '\n');
+    n++;
+  }
+  if (!n) process.stdout.write(c('gray', 'nothing to clean\n'));
+}
+
+// ----------------------------------------------------------------------------
+// install-hooks — wire self-registration + teach both vendors the CLI exists
+// ----------------------------------------------------------------------------
+// This replaces what an MCP server's auto tool-listing would have done: instead of a
+// listener, we (a) register each Claude session automatically at startup via a SessionStart
+// hook, and (b) append a documented, marked instruction block to CLAUDE.md / AGENTS.md so the
+// models know `fleet` is available. Everything is idempotent and marked for clean removal.
+const FLEET_MARK_BEGIN = '<!-- BEGIN fleet (managed by `fleet install-hooks`) -->';
+const FLEET_MARK_END = '<!-- END fleet -->';
+
+// Short pointer only — awareness is eager (the model must KNOW fleet exists to reach for it), but
+// the detailed usage lives in the README and is read on demand, so this costs ~4 lines of standing
+// context per session instead of ~20. The README path is where `fleet install-hooks` generated it.
+const README_PATH = path.join(__dirname, 'README.md');
+function instructionBlock(selfBin) {
+  return `${FLEET_MARK_BEGIN}
+## fleet — coordinate coding-agent sessions
+
+\`${selfBin}\` lets you message and spawn across your Claude Code and Codex sessions (either vendor).
+**You already know how to use it from the three commands below — do NOT read the README, run \`--help\`,
+inspect \`~/.fleet/registry.json\`, or otherwise explore how to send a message. Just run these:**
+
+- **List who you can reach:**  \`${selfBin} list\`  →  shows every session by name.
+- **Message another session:**  \`${selfBin} send <name> "<your message>" --from <your-own-name>\`
+  → delivers your text. Target may be Claude OR Codex (Claude wakes on it; Codex queues it via \`codex queue\`).
+- **Read messages sent to you:**  \`${selfBin} inbox --name <your-own-name>\`  (replies also arrive on their own as messages).
+
+Your \`<your-own-name>\` is this session's row in \`${selfBin} list\`. That is the entire everyday surface.
+If a background subagent you started shows \`interrupted\` or \`failed\` in \`${selfBin} status\`, continue it with
+\`${selfBin} resume <handle>\` (same session, prior work kept); when you no longer need a run, \`${selfBin} clean <handle>\`.
+The same \`resume\`/\`clean\` work on a \`fleet workflow\` run id: a resumed workflow skips agents that already finished.
+Advanced commands (\`spawn\`, \`status\`, \`stop\`, \`resume\`, \`clean\`, \`rename\`, \`workflow\`, flags like \`--bg\`/\`--persist\`/\`--model\`/\`--effort\`) are in
+\`${README_PATH}\` — consult it ONLY if you specifically need those, never to learn basic send/list.
+Use \`${selfBin} doctor\` to see installed vendors and available features. Missing vendor CLIs do not prevent other vendors from working.
+Running fleet-owned ACP background agents accept \`send\` (interrupt and steer) or \`send --queue\` (wait for the current turn).
+Interactive-session messaging requires the target vendor's live messaging support; see the command reference for vendor limits.
+Prefer native SendMessage/ListAgents for Claude↔Claude; use fleet when the other side is Codex.
+
+**Coordination etiquette.** When asked to work *with* another session ("reach consensus with X, then
+make the change"): COORDINATE, don't redo that session's task. \`list\` → \`send\` your proposal → wait for
+the reply → exchange until you converge → the session that owns the work makes the change. Do not
+install tools, build artifacts, or re-explore the task to "help" — a few \`send\` round-trips is the whole job.
+${FLEET_MARK_END}`;
+}
+
+function upsertBlock(file, block) {
+  let content = '';
+  try { content = fs.readFileSync(file, 'utf8'); } catch { /* new file */ }
+  const b = content.indexOf(FLEET_MARK_BEGIN);
+  const e = content.indexOf(FLEET_MARK_END);
+  if (b >= 0 && e > b) {
+    // Replace the existing managed block in place — diff-only, never clobber the rest of the file.
+    content = content.slice(0, b) + block + content.slice(e + FLEET_MARK_END.length);
+  } else {
+    content = (content.trimEnd() + '\n\n' + block + '\n').replace(/^\n+/, '');
+  }
+  fs.writeFileSync(file, content);
+}
+
+function cmdInstallHooks(opts) {
+  const selfBin = opts.bin || process.argv[1] || 'fleet';
+  const block = instructionBlock(selfBin);
+  const results = Object.values(ADAPTERS).filter(a => a.installHooks).map(a => a.installHooks(selfBin, block, opts.dryRun));
+  process.stdout.write((opts.dryRun ? c('yellow', '[dry-run] ') : c('green', '✓ ')) + 'install-hooks:\n');
+  for (const r of results) for (const d of r.done) process.stdout.write('  • ' + d + '\n');
+  for (const r of results) if (r.manual) process.stdout.write(r.manual);
+}
+// ----------------------------------------------------------------------------
+// ===== vendor adapters: BEGIN =====
+const DEFAULT_VENDOR = 'codex';
+const DEFAULT_SELF_VENDOR = 'claude';
+// Required: identity/caps, bin, testedVersions, features, prompt, head(task, vi), ordered [key, (value, spec, vi) => argv]
+// steps, parser(vi) -> {line, end?}|{whole}, deleteSession(id). Optional: env (object or
+// (spec, vi) => object; absent or empty inherits the environment), versionArgs/tail,
+// prepareRun(opts, vi) -> {args, discover, cleanup, sessionId}, cleanStderr, sessionExists,
+// deliver/reachable/resolve/recordStatus/address/discover/liveAddress/keptReachable,
+// Optional _test exposes adapter-local helpers for tests; core never reads it.
+// self.{nameEnv, detect, fromEnv, fromHook}, installHooks -> {done, manual}, text.
+// Optional sessionIdPattern, shortId(id, n), check(spec), parser().end(code, ctx).
+// Optional `mcp` step (sel = {selected, servers, others, file, whole} from --mcp/--mcp-config) and
+// text.refusals.mcp(ctx): without the step (or, for an ACP run, without 'mcp' in acp.steps) --mcp is refused.
+// Optional mcpOwnDefinitions: the vendor holds server definitions itself, so --mcp names need no file.
+// Optional mcpDefinitions() -> {from, servers}: the vendor's own definitions, for a vendor that must be handed
+// them back (sel.servers); --mcp names then need no file. Optional mcpNames(cwd) -> [names] for `fleet mcp list`.
+// Optional acp.{feature, head(vi), steps, configure(spec, vi) -> [{configId, value, flag}],
+// permission(options, spec) -> outcome}.
+// Core validates session ids (adapter sessionIdPattern, default UUID), formats payloads,
+// spawns children and owns exits/output. The vi seam
+// carries cached detection; adapters use module-top dependencies and return values or throw.
+// Features: {id, since, verified, probe?, caps?, param?, fix?}; helpArgs defaults to ['--help'].
+const CLAUDE_1M_ALIASES = new Set(['opus', 'sonnet']);
+function claudeModelFor(m, context) { return context === 'default' ? m.replace(/\[1m\]$/i, '') : CLAUDE_1M_ALIASES.has(m) ? `${m}[1m]` : m; }
+function claudeSocketDirs() {
+  const uid = process.getuid ? process.getuid() : '';
+  const override = process.env.FLEET_SOCKET_DIR;
+  const base = process.env.XDG_RUNTIME_DIR || process.env.CLAUDE_CODE_TMPDIR || '/tmp';
+  const fallback = process.env.TERMUX_VERSION && process.env.PREFIX ? path.join(process.env.PREFIX, 'tmp') : '/tmp';
+  const dirs = [override || path.join(base, 'cc-socks')];
+  if (process.getuid) dirs.push(override ? `${override}-${uid}` : path.join(fallback, `cc-socks-${uid}`));
+  return [...new Set(dirs)];
+}
+// A session is live if its inbox socket exists.
+function claudeSocketLive(sock) {
+  if (!sock) return false;
+  try { return fs.statSync(sock).isSocket(); } catch { return false; }
+}
+
+// Enumerate live inbox sockets regardless of registry.
+function claudeLiveSockets() {
+  const out = [];
+  for (const dir of claudeSocketDirs()) {
+    let entries;
+    try { entries = fs.readdirSync(dir); } catch { continue; }
+    for (const e of entries) {
+      if (!e.endsWith('.sock')) continue;
+      const full = path.join(dir, e);
+      if (claudeSocketLive(full)) out.push({ socket: full, pid: Number(e.replace('.sock', '')) || null });
+    }
+  }
+  return out;
+}
+
+function normalizeClaudeLine(line, ctx) {
+  let o;
+  try { o = JSON.parse(line); } catch { return line.trim() ? [{ kind: 'log', vendor: 'claude', name: ctx.name, text: line.trim() }] : []; }
+  if (o === null || typeof o !== 'object' || Array.isArray(o)) return [];
+  const t = o.type;
+  if (t === 'system') {
+    if (o.session_id) ctx.sessionId = o.session_id;
+    if (o.subtype === 'init') return [{ kind: 'session', vendor: 'claude', name: ctx.name, sessionId: o.session_id, model: o.model }];
+    return []; // hooks, commands_changed, etc. — drop to keep output legible
+  }
+  if (t === 'assistant' && o.message) {
+    const ev = [];
+    const model = o.message.model;
+    const content = o.message.content;
+    // content can be a plain string (simple reply) or an array of blocks.
+    if (typeof content === 'string') {
+      if (content) ev.push({ kind: 'assistant_text', vendor: 'claude', name: ctx.name, model, text: content });
+    } else if (Array.isArray(content)) {
+      for (const b of content) {
+        if (!b || typeof b !== 'object') continue;
+        if (b.type === 'text') ev.push({ kind: 'assistant_text', vendor: 'claude', name: ctx.name, model, text: b.text });
+        else if (b.type === 'thinking') ev.push({ kind: 'reasoning', vendor: 'claude', name: ctx.name, model, text: b.thinking });
+        else if (b.type === 'tool_use') ev.push({ kind: 'tool_begin', vendor: 'claude', name: ctx.name, model, tool: b.name, text: JSON.stringify(b.input || {}).slice(0, 120) });
+      }
+    }
+    return ev;
+  }
+  if (t === 'user' && o.message) {
+    const ev = [];
+    const content = o.message.content;
+    if (Array.isArray(content)) for (const b of content) {
+      if (b && typeof b === 'object' && b.type === 'tool_result') ev.push({ kind: 'tool_end', vendor: 'claude', name: ctx.name, tool: b.tool_use_id || 'tool', ok: !b.is_error });
+    }
+    return ev;
+  }
+  if (t === 'result') {
+    if (o.is_error) return [{ kind: 'turn_failed', vendor: 'claude', name: ctx.name, text: o.subtype || 'error' }];
+    return [{ kind: 'turn_complete', vendor: 'claude', name: ctx.name, usage: o.usage || null, costUsd: o.total_cost_usd || null, finalText: o.result || '' }];
+  }
+  return [];
+}
+
+function deliverToClaude(rec, payload) {
+  return new Promise((resolve, reject) => {
+    const sock = rec.claudeSocket;
+    if (!claudeSocketLive(sock)) return reject(new Error(`claude session '${rec.name}' has no live inbox socket`));
+
+    const conn = net.connect(sock, () => {
+      if (rec.claudeToken) conn.write(JSON.stringify({ type: 'auth', token: rec.claudeToken }) + '\n');
+      conn.write(JSON.stringify({ type: 'user', message: { role: 'user', content: payload } }) + '\n');
+      conn.end();
+    });
+    conn.setTimeout(5000, () => { conn.destroy(); reject(new Error('timed out writing to claude inbox socket')); });
+    conn.on('error', reject);
+    conn.on('close', () => resolve());
+  });
+}
+
+// Claude keeps user MCP servers in ~/.claude.json and has no per-run switch for them, so a --mcp run hands
+// the chosen definitions back under --strict-mcp-config.
+function claudeMcpServers() {
+  const file = path.join(HOME, '.claude.json');
+  let cfg;
+  try { cfg = JSON.parse(fs.readFileSync(file, 'utf8')); }
+  catch (e) { throw new Error(`can't read Claude's MCP servers from ${file}: ${e.code === 'ENOENT' ? 'no such file' : e.message}`); }
+  const servers = cfg && cfg.mcpServers;
+  return { from: file, servers: servers && typeof servers === 'object' && !Array.isArray(servers) ? servers : {} };
+}
+const CLAUDE = {
+  id: 'claude', displayName: 'Claude', color: '\x1b[38;5;208m', bin: 'claude',
+  caps: { spawn: true, resume: true, liveMessaging: true, joinLive: true, steerOwned: true, liveProgress: true, effort: true, nativeEphemeral: true, sandbox: 'permission-mode', context: true },
+  testedVersions: { min: '2.1.311', max: '2.1.311' },
+  features: [
+    { id: 'claude.stream-json', since: '2.1.311', verified: '2.1.311', probe: /stream-json/ },
+    { id: 'claude.effort', since: '2.1.311', verified: '2.1.311', probe: /--effort\b/, caps: { effort: true }, param: '--effort', fix: 'claude update' },
+    { id: 'claude.session-id', since: '2.1.311', verified: '2.1.311', probe: /--session-id\b/ },
+    { id: 'claude.no-session-persistence', since: '2.1.311', verified: '2.1.311', probe: /--no-session-persistence\b/, caps: { nativeEphemeral: true } },
+    { id: 'claude.auto-mode', since: '2.1.311', verified: '2.1.311', probe: /"auto"/ },
+  ],
+  mcpDefinitions: claudeMcpServers,
+  mcpNames: () => Object.keys(claudeMcpServers().servers),
+  prompt: 'stdin',
+  head: () => ['-p', '--output-format', 'stream-json', '--verbose'],
+  steps: [
+    ['model', (m, spec) => ['--model', claudeModelFor(m, spec.context)]],
+    ['effort', (e, s, vi) => vi.on('claude.effort') ? ['--effort', e] : []],
+    // Auto mode lets a classifier approve shell commands a headless run would otherwise deny; read-only stays plan.
+    ['writable', (w, s, vi) => ['--permission-mode', w ? (vi.on('claude.auto-mode') ? 'auto' : 'acceptEdits') : 'plan']],
+    ['keep', (k, s, vi) => k || !vi.on('claude.no-session-persistence') ? [] : ['--no-session-persistence']],
+    // --mcp-config is variadic: the joined `=` form keeps it from swallowing the next argument.
+    ['mcp', sel => ['--strict-mcp-config', `--mcp-config=${sel.whole ? sel.file : JSON.stringify({ mcpServers: sel.servers })}`]],
+    ['resume', id => ['--resume', id]],
+  ],
+  deleteSession(sessionId) {
+    const root = path.join(HOME, '.claude', 'projects');
+    let dirs = [];
+    try { dirs = fs.readdirSync(root); } catch { return false; }
+    let removed = false;
+    for (const d of dirs) {
+      const file = path.join(root, d, `${sessionId}.jsonl`);
+      if (!fs.existsSync(file)) continue;
+      fs.rmSync(file, { force: true });
+      fs.rmSync(path.join(root, d, sessionId), { recursive: true, force: true });
+      removed = true;
+    }
+    return removed;
+  },
+  parser: vi => ({ line: normalizeClaudeLine }),
+  self: {
+    nameEnv: 'CLAUDE_CODE_SESSION_NAME',
+    detect: env => !!(env.CLAUDE_CODE_SESSION_ID || env.CLAUDE_CODE_MESSAGING_SOCKET),
+    fromEnv(opts, env) {
+      const sessionId = opts.session || env.CLAUDE_CODE_SESSION_ID || null;
+      const socket = opts.socket || env.CLAUDE_CODE_MESSAGING_SOCKET || null;
+      if (!socket) throw new Error('cannot identify this Claude session (no $CLAUDE_CODE_MESSAGING_SOCKET). Run this from the session you want to rename, or use `fleet register` with explicit flags.');
+      return { sessionId, claudeSocket: socket, claudeToken: opts.token || env.CLAUDE_CODE_MESSAGING_TOKEN || null };
+    },
+    fromHook(hook, env) {
+      const socket = env.CLAUDE_CODE_MESSAGING_SOCKET || null;
+      return socket ? { claudeSocket: socket, claudeToken: env.CLAUDE_CODE_MESSAGING_TOKEN || null } : null;
+    },
+  },
+  installHooks(selfBin, block, dryRun) {
+    const done = [];
+    // 1) Claude SessionStart hook: self-register this session with its socket + token.
+    //    Written as a settings.json hook entry under ~/.claude/settings.json (merged, not clobbered).
+    const claudeSettings = path.join(HOME, '.claude', 'settings.json');
+    let settings = {};
+    try { settings = JSON.parse(fs.readFileSync(claudeSettings, 'utf8')) || {}; } catch { /* new */ }
+    settings.hooks = settings.hooks || {};
+    // register-hook reads the SessionStart JSON from stdin and the socket/token from env itself,
+    // so the settings entry stays a clean one-liner. Fires on every source (startup/resume/...).
+    const hookCmd = `"${selfBin}" register-hook`;
+    const entry = { hooks: [{ type: 'command', command: hookCmd }] };
+    const existing = Array.isArray(settings.hooks.SessionStart) ? settings.hooks.SessionStart : [];
+    const already = JSON.stringify(existing).includes('fleet') || JSON.stringify(existing).includes(selfBin);
+    if (!already) { settings.hooks.SessionStart = existing.concat([entry]);
+      if (!dryRun) { fs.mkdirSync(path.dirname(claudeSettings), { recursive: true }); fs.writeFileSync(claudeSettings, JSON.stringify(settings, null, 2)); }
+      done.push(`Claude SessionStart hook → ${claudeSettings}`);
+    } else done.push(`Claude SessionStart hook already present → ${claudeSettings}`);
+
+    const claudeMd = path.join(HOME, '.claude', 'CLAUDE.md');
+    if (!dryRun) { try { upsertBlock(claudeMd, block); done.push(`fleet block → ${claudeMd}`); } catch (e) { done.push(`SKIP ${claudeMd}: ${e.message}`); } }
+    else done.push(`would upsert block → ${claudeMd}`);
+    return { done };
+  },
+  deliver: deliverToClaude,
+  reachable: rec => claudeSocketLive(rec.claudeSocket),
+  recordStatus: rec => ({ live: claudeSocketLive(rec.claudeSocket), detail: rec.claudeSocket || '' }),
+  address: rec => rec.claudeSocket,
+  discover(reg, seen) {
+    const registeredSockets = new Set(Object.values(reg).map(r => r.claudeSocket).filter(Boolean));
+    return claudeLiveSockets().filter(s => !registeredSockets.has(s.socket)).map(s =>
+      ({ name: `pid-${s.pid}`, vendor: 'claude', live: true, detail: s.socket, cwd: '', discovered: true }));
+  },
+  liveAddress() {
+    const before = new Set(claudeLiveSockets().map(s => s.socket));
+    return ev => {
+      if (ev.kind !== 'session') return null;
+      const fresh = claudeLiveSockets().map(s => s.socket).find(s => !before.has(s));
+      return fresh ? { socket: fresh, token: null } : null;
+    };
+  },
+};
+const CODEX_INDEX = path.join(process.env.CODEX_HOME || path.join(HOME, '.codex'), 'session_index.jsonl');
+// The on-disk index is the addressable set of names/ids; thread liveness is best-effort.
+function codexIndex() {
+  const out = [];
+  let raw;
+  try { raw = fs.readFileSync(CODEX_INDEX, 'utf8'); } catch { return out; }
+  for (const line of raw.split('\n')) {
+    const t = line.trim();
+    if (!t) continue;
+    try {
+      const o = JSON.parse(t);
+      if (o && o.id) out.push({ id: o.id, name: o.thread_name || o.id, updatedAt: o.updated_at || null });
+    } catch { /* skip malformed line */ }
+  }
+  // last-write-wins per id (renames append a new line with the same id)
+  const byId = new Map();
+  for (const r of out) byId.set(r.id, r);
+  return [...byId.values()];
+}
+
+function normalizeCodexLine(line, ctx) {
+  let o;
+  try { o = JSON.parse(line); } catch { return line.trim() ? [{ kind: 'log', vendor: 'codex', name: ctx.name, text: line.trim() }] : []; }
+  // Valid JSON that isn't an object (null, number, bare array) must not crash the stream.
+  if (o === null || typeof o !== 'object' || Array.isArray(o)) return [];
+  const t = o.type;
+  if (t === 'thread.started') { ctx.sessionId = o.thread_id; return [{ kind: 'session', vendor: 'codex', name: ctx.name, sessionId: o.thread_id }]; }
+  if (t === 'turn.started') return [];
+  if (t === 'item.completed' && o.item) {
+    const it = o.item;
+    if (it.type === 'agent_message') return [{ kind: 'assistant_text', vendor: 'codex', name: ctx.name, text: it.text || '' }];
+    if (it.type === 'reasoning') return [{ kind: 'reasoning', vendor: 'codex', name: ctx.name, text: it.text || '' }];
+    if (it.type === 'command_execution') return [{ kind: 'tool_end', vendor: 'codex', name: ctx.name, tool: 'shell', ok: it.exit_code == null ? true : it.exit_code === 0, text: it.command || '' }];
+    if (it.type === 'error') return [{ kind: 'log', vendor: 'codex', name: ctx.name, text: 'error-item: ' + (it.message || '') }];
+    return [{ kind: 'tool_end', vendor: 'codex', name: ctx.name, tool: it.type, ok: true }];
+  }
+  if (t === 'item.started' && o.item) {
+    return [{ kind: 'tool_begin', vendor: 'codex', name: ctx.name, tool: o.item.type, text: o.item.command || '' }];
+  }
+  if (t === 'turn.completed') return [{ kind: 'turn_complete', vendor: 'codex', name: ctx.name, usage: o.usage || null }];
+  if (t === 'turn.failed') return [{ kind: 'turn_failed', vendor: 'codex', name: ctx.name, text: (o.error && o.error.message) || 'turn failed' }];
+  if (t === 'error') return [{ kind: 'turn_failed', vendor: 'codex', name: ctx.name, text: o.message || 'error' }];
+  return [];
+}
+
+function deliverToCodex(rec, payload) {
+  const thread = rec.sessionId || rec.name;
+  if (!thread) throw new Error(`codex session '${rec.name}' has no thread id or name`);
+
+  // codex queue delivers into the app-server thread; it enqueues (and, where supported, wakes).
+  try {
+    execFileSync('codex', ['queue', '--thread', String(thread), '--message', payload], {
+      stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000,
+    });
+  } catch (e) {
+    if (e.code === 'E2BIG') throw new Error('message too large to pass as a codex queue argument (ARG_MAX)');
+    const stderr = (e.stderr && e.stderr.toString()) || e.message || String(e);
+    throw new Error(`codex queue failed: ${String(stderr).trim()}`);
+  }
+}
+
+// The MCP servers Codex itself defines (name, enabled, transport), from its own CLI (`codex mcp list --json`), cached per directory.
+// The cache lives for one fleet process, so a Codex config edited during a long workflow is seen only by the next run.
+const CODEX_MCP_CACHE = new Map();
+function codexMcpServers(cwd) {
+  const dir = path.resolve(cwd || process.cwd());
+  if (CODEX_MCP_CACHE.has(dir)) return CODEX_MCP_CACHE.get(dir);
+  let out, list;
+  try { out = execFileSync(CODEX.bin, ['mcp', 'list', '--json'], { cwd: dir, encoding: 'utf8', timeout: 20000, stdio: ['ignore', 'pipe', 'pipe'] }); }
+  catch (e) { throw new Error(`can't list Codex's MCP servers (\`${CODEX.bin} mcp list --json\` failed: ${e.code === 'ENOENT' ? 'not found on PATH' : String(e.stderr || e.message).trim().split('\n')[0]})`); }
+  try { list = JSON.parse(out); } catch { list = null; }
+  if (!Array.isArray(list) || list.some(x => !x || typeof x.name !== 'string')) throw new Error(`can't list Codex's MCP servers (\`${CODEX.bin} mcp list --json\` didn't print a JSON list of {name})`);
+  CODEX_MCP_CACHE.set(dir, list);
+  return list;
+}
+function codexMcpDefined(cwd) { return codexMcpServers(cwd).map(x => x.name); }
+// Plugin servers are listed but have no config.toml entry, and `-c mcp_servers.<n>.enabled=…` alone on such a name
+// makes Codex refuse to start. A placeholder of the server's own transport, turned off, works for any server.
+const CODEX_MCP_OFF = {
+  stdio: n => ['-c', `mcp_servers.${n}.command="true"`, '-c', `mcp_servers.${n}.enabled=false`],
+  streamable_http: n => ['-c', `mcp_servers.${n}.url="http://127.0.0.1:9"`, '-c', `mcp_servers.${n}.enabled=false`],
+};
+function codexMcpArgs(server, on) {
+  // Without the listed state and transport there is nothing to go on: keep the plain flag.
+  if (typeof server.enabled !== 'boolean' || !server.transport) return ['-c', `mcp_servers.${server.name}.enabled=${on}`];
+  if (server.enabled === on) return []; // already in the wanted state
+  if (on) return ['-c', `mcp_servers.${server.name}.enabled=true`];
+  // An unknown transport keeps the plain flag, as before placeholders: it works for config servers.
+  const off = CODEX_MCP_OFF[server.transport.type];
+  return off ? off(server.name) : ['-c', `mcp_servers.${server.name}.enabled=false`];
+}
+const CODEX = {
+  id: 'codex', displayName: 'Codex', color: '\x1b[38;5;39m', bin: 'codex',
+  caps: { spawn: true, resume: true, liveMessaging: true, joinLive: true, steerOwned: true, liveProgress: true, effort: true, nativeEphemeral: true, sandbox: 'os-sandbox', context: false },
+  testedVersions: { min: '0.166.0', max: '0.169.0' },
+  helpArgs: ['exec', '--help'],
+  features: [
+    { id: 'codex.exec-json', since: '0.166.0', verified: '0.166.0', probe: /--json\b/ },
+    { id: 'codex.ephemeral', since: '0.166.0', verified: '0.166.0', probe: /--ephemeral\b/, caps: { nativeEphemeral: true } },
+    { id: 'codex.resume', since: '0.166.0', verified: '0.166.0' },
+    { id: 'codex.reasoning-effort', since: '0.166.0', verified: '0.166.0', caps: { effort: true }, param: '--effort', fix: 'npm i -g @openai/codex@latest' },
+    { id: 'codex.approve-for-me', since: '0.169.0', verified: '0.169.0', probe: /--approve-for-me\b/ },
+  ],
+  text: { refusals: { context: () => ({
+    head: "--context default isn't supported for codex (Codex takes its context window from model_context_window in ~/.codex/config.toml; fleet can't reset it for one run).",
+    hint: '  Drop --context, or change model_context_window in ~/.codex/config.toml.',
+  }) } },
+  check(spec) {
+    if (!spec.mcp) return null;
+    let defined;
+    try { defined = codexMcpDefined(spec.cwd); } catch (e) { return { code: 1, head: e.message, hint: '  Fix `codex mcp list` first, or drop --mcp/--mcp-config.' }; }
+    // Explicit --mcp names must exist; a whole-file selection skips servers Codex doesn't define (it loads fewer, never more).
+    const missing = spec.mcp.whole ? [] : spec.mcp.selected.filter(n => !defined.includes(n));
+    return missing.length ? { code: 1, head: `unknown MCP server${missing.length > 1 ? 's' : ''} for codex: ${missing.join(', ')} (codex mcp list has: ${defined.join(', ') || 'none'})`,
+      hint: '  Add it to your Codex config (codex mcp add), or drop it from --mcp.' } : null;
+  },
+  mcpOwnDefinitions: true,
+  mcpNames: cwd => codexMcpDefined(cwd),
+  prepareRun: (opts, vi) => opts.mcp === undefined && !opts.mcpConfig ? {} : { args: { codexMcpDefined: codexMcpDefined(opts.cwd), codexMcpServers: codexMcpServers(opts.cwd) } },
+  prompt: 'stdin',
+  head: () => ['exec', '--json', '--skip-git-repo-check'],
+  steps: [
+    ['model', m => ['--model', m]],
+    ['effort', (e, s, vi) => vi.on('codex.reasoning-effort') ? ['--config', `model_reasoning_effort="${e}"`] : []],
+    // --approve-for-me implies the workspace-write sandbox (Codex rejects it alongside -s) and auto-reviews escalations.
+    ['writable', (w, s, vi) => w && vi.on('codex.approve-for-me') ? ['--approve-for-me'] : ['-s', w ? 'workspace-write' : 'read-only']],
+    ['keep', (k, s, vi) => k || !vi.on('codex.ephemeral') ? [] : ['--ephemeral']],
+    ['cwd', d => ['-C', d]],
+    // Codex uses its own definitions, and `-c mcp_servers.<n>.enabled=…` for a name it doesn't define fails the
+    // whole run, so only servers `codex mcp list` reports are touched (prepareRun supplies them as codexMcpServers).
+    ['mcp', (sel, s) => (s.codexMcpServers || (s.codexMcpDefined || []).map(name => ({ name })))
+      .flatMap(server => codexMcpArgs(server, sel.selected.includes(server.name)))],
+    ['resume', id => ['resume', id]], // exec flags precede the positional resume
+  ],
+  tail: ['-'],
+  deleteSession(sessionId) {
+    try { execFileSync('codex', ['delete', '--force', sessionId], { stdio: 'ignore', timeout: 20000 }); return true; }
+    catch { return false; }
+  },
+  parser: vi => ({ line: normalizeCodexLine }),
+  self: {
+    fromEnv(opts, env) {
+      // Preserve the 0.1.0 quirk: this side also reads the other CLI's session-id env.
+      const sessionId = opts.session || env.CLAUDE_CODE_SESSION_ID || null;
+      if (!sessionId) throw new Error('cannot identify this Codex session (no thread id). Pass --session <thread-id>.');
+      return { sessionId };
+    },
+    fromHook: (hook, env) => hook.session_id ? {} : null,
+  },
+  installHooks(selfBin, block, dryRun) {
+    const done = [];
+    const codexHome = process.env.CODEX_HOME || path.join(HOME, '.codex');
+    const agentsMd = path.join(codexHome, 'AGENTS.md');
+    if (!dryRun) { try { fs.mkdirSync(codexHome, { recursive: true }); upsertBlock(agentsMd, block); done.push(`fleet block → ${agentsMd}`); } catch (e) { done.push(`SKIP ${agentsMd}: ${e.message}`); } }
+    else done.push(`would upsert block → ${agentsMd}`);
+
+    // Merge the supported JSON hook format; leave existing inline TOML hooks untouched.
+    const codexConfig = path.join(codexHome, 'config.toml');
+    const hookFile = path.join(codexHome, 'hooks.json');
+    let codexToml = '';
+    try { codexToml = fs.readFileSync(codexConfig, 'utf8'); } catch { /* none */ }
+    let settings = {};
+    try { settings = JSON.parse(fs.readFileSync(hookFile, 'utf8')); }
+    catch (e) { if (e.code !== 'ENOENT') throw new Error(`Cannot read ${hookFile}: ${e.message}`); }
+    if (!settings || typeof settings !== 'object' || Array.isArray(settings) ||
+        (settings.hooks !== undefined && (!settings.hooks || typeof settings.hooks !== 'object' || Array.isArray(settings.hooks))) ||
+        (settings.hooks?.SessionStart !== undefined && !Array.isArray(settings.hooks.SessionStart))) {
+      throw new Error(`Invalid hook configuration in ${hookFile}; left untouched`);
+    }
+    const existing = settings.hooks?.SessionStart || [];
+    const jsonHookPresent = existing.some(group => Array.isArray(group?.hooks) && group.hooks.some(hook =>
+      hook?.type === 'command' && /\bregister-hook\b/.test(hook.command || '') && /--vendor\s+codex\b/.test(hook.command || '')));
+    const tomlHookPresent = /register-hook/.test(codexToml) && /--vendor\s+codex\b/.test(codexToml);
+    if (jsonHookPresent || tomlHookPresent) {
+      done.push(`Codex SessionStart hook already present → ${jsonHookPresent ? hookFile : codexConfig}`);
+    } else {
+      if (!dryRun) {
+        settings.hooks = settings.hooks || {};
+        const quotedBin = "'" + selfBin.replaceAll("'", "'\\''") + "'";
+        settings.hooks.SessionStart = existing.concat([{ hooks: [{ type: 'command', command: `${quotedBin} register-hook --vendor codex`, timeout: 5 }] }]);
+        fs.mkdirSync(codexHome, { recursive: true });
+        fs.writeFileSync(hookFile, JSON.stringify(settings, null, 2) + '\n');
+      }
+      done.push(`${dryRun ? 'would add' : 'added'} Codex SessionStart hook → ${hookFile}`);
+    }
+    return { done };
+  },
+  deliver: deliverToCodex,
+  keptReachable: true,
+  resolve(target) {
+    const hit = codexIndex().find(x => x.name === target || x.id === target);
+    return hit ? { name: hit.name, vendor: 'codex', sessionId: hit.id } : null;
+  },
+  discover(reg, seen) {
+    return codexIndex().filter(x => !seen.has(`codex:${x.id}`)).map(x =>
+      ({ name: x.name, vendor: 'codex', live: null, detail: x.id, cwd: '', updatedAt: x.updatedAt, discovered: true }));
+  },
+  liveAddress: () => ev => ev.kind === 'session' && ev.sessionId ? { sessionId: ev.sessionId } : null,
+};
+// Plain-text stdout becomes events at exit: only a clean, non-empty answer completes a turn.
+function normalizeCopilotOutput(stdout, code, ctx) {
+  const text = String(stdout || '').trim();
+  const base = { vendor: 'copilot', name: ctx.name };
+  if (code === 0 && text) return [{ kind: 'assistant_text', ...base, text }, { kind: 'turn_complete', ...base, usage: null, finalText: text }];
+  const why = code === 0 ? 'copilot returned an empty answer' : code == null ? 'copilot was stopped by a signal' : `copilot exited ${code}`;
+  return [{ kind: 'turn_failed', ...base, text: why }];
+}
+
+function copilotJsonParser() {
+  let final = '', last = '';
+  const tools = [];
+  return { line(line, ctx) {
+    const base = { vendor: 'copilot', name: ctx.name };
+    let o;
+    try { o = JSON.parse(line); } catch { return line.trim() ? [{ kind: 'log', ...base, text: line.trim() }] : []; }
+    if (!o || typeof o !== 'object' || Array.isArray(o) || o.ephemeral === true) return [];
+    const data = o.data || {};
+    if (o.type === 'assistant.message' && data.content) {
+      last = data.content;
+      if (data.phase === 'final_answer') final = last;
+      return [{ kind: 'assistant_text', ...base, model: data.model, text: last }];
+    }
+    if (o.type === 'tool.execution_start') {
+      tools.push(data.toolName);
+      return [{ kind: 'tool_begin', ...base, tool: data.toolName || 'tool', text: JSON.stringify(data.arguments || {}).slice(0, 120) }];
+    }
+    if (o.type === 'tool.execution_complete') return [{ kind: 'tool_end', ...base, tool: data.toolName || tools.shift() || 'tool', ok: data.success !== false }];
+    if (o.type !== 'result') return [];
+    const events = [];
+    if (o.sessionId && !ctx.sessionId) { ctx.sessionId = o.sessionId; events.push({ kind: 'session', ...base, sessionId: o.sessionId }); }
+    events.push(o.exitCode === 0 && (final || last)
+      ? { kind: 'turn_complete', ...base, usage: o.usage || null, finalText: final || last }
+      : { kind: 'turn_failed', ...base, text: o.exitCode === 0 ? 'copilot returned an empty answer' : `copilot exited ${o.exitCode}` });
+    return events;
+  } };
+}
+
+// Launcher node-version announcements are noise, not errors.
+function cleanCopilotStderr(s) {
+  return String(s || '').split('\n').filter(l => !/^Now using node v\S+ \(npm v\S+\)\s*$/.test(l)).join('\n').trim();
+}
+
+// Exactly one session-<uuid>.log in a fresh per-run dir identifies the session.
+function copilotSessionFromLogDir(dir) {
+  let names;
+  try { names = fs.readdirSync(dir); } catch { return null; }
+  const ids = names.map(n => /^session-(.+)\.log$/.exec(n)).filter(m => m && UUID_RE.test(m[1])).map(m => m[1]);
+  return ids.length === 1 ? ids[0] : null;
+}
+
+// State is under $XDG_STATE_HOME/.copilot, else ~/.copilot; read the env at call time.
+function copilotStateRoot() { return path.join(process.env.XDG_STATE_HOME || HOME, '.copilot'); }
+function copilotSessionPaths(id) { const d = path.join(copilotStateRoot(), 'session-state'); return [path.join(d, `${id}.jsonl`), path.join(d, id)]; }
+function copilotSessionExists(id) { return !!id && UUID_RE.test(id) && COPILOT.sessionExists(id); }
+// Every MCP server Copilot would load in a directory (user config, trusted workspace, plugins, built-ins), as
+// {name: source}, from its own CLI (`copilot mcp list --json`), cached per directory for one fleet process.
+const COPILOT_MCP_CACHE = new Map();
+function copilotMcpDefined(cwd) {
+  const dir = path.resolve(cwd || process.cwd());
+  if (COPILOT_MCP_CACHE.has(dir)) return COPILOT_MCP_CACHE.get(dir);
+  let out, list;
+  try { out = execFileSync(COPILOT.bin, ['mcp', 'list', '--json'], { cwd: dir, encoding: 'utf8', timeout: 20000, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, ...COPILOT.env } }); }
+  catch (e) { throw new Error(`can't list Copilot's MCP servers (\`${COPILOT.bin} mcp list --json\` failed: ${e.code === 'ENOENT' ? 'not found on PATH' : String(e.stderr || e.message).trim().split('\n')[0]})`); }
+  try { list = JSON.parse(out).mcpServers; } catch { list = null; }
+  if (!list || typeof list !== 'object' || Array.isArray(list)) throw new Error(`can't list Copilot's MCP servers (\`${COPILOT.bin} mcp list --json\` didn't print {"mcpServers": {...}})`);
+  const defined = Object.fromEntries(Object.entries(list).map(([n, d]) => [n, String((d && d.source) || '')]));
+  COPILOT_MCP_CACHE.set(dir, defined);
+  return defined;
+}
+
+const COPILOT = {
+  id: 'copilot', displayName: 'Copilot', color: '\x1b[38;5;135m', bin: 'copilot',
+  caps: { spawn: true, resume: true, liveMessaging: false, joinLive: false, steerOwned: false, liveProgress: false, effort: false, nativeEphemeral: false, sandbox: 'tool-deny-list', context: false },
+  testedVersions: { min: '0.0.369', max: '1.0.107' },
+  features: [
+    { id: 'copilot.json-stream', since: '1.0.107', verified: '1.0.107', probe: /--output-format\b/, caps: { liveProgress: true } },
+    { id: 'copilot.session-id', since: '1.0.107', verified: '1.0.107', probe: /--session-id\b/ },
+    { id: 'copilot.reasoning-effort', since: '1.0.107', verified: '1.0.107', probe: /--reasoning-effort\b/, caps: { effort: true }, param: '--effort', fix: 'copilot update' },
+    { id: 'copilot.context', since: '1.0.107', verified: '1.0.107', probe: /--context\b/, caps: { context: true }, param: '--context', fix: 'copilot update' },
+    { id: 'copilot.acp', since: '1.0.107', verified: '1.0.107', probe: /--acp\b/, caps: { steerOwned: true } },
+  ],
+  env: { COPILOT_AUTO_UPDATE: 'false' },
+  sessionExists: id => copilotSessionPaths(id).some(p => fs.existsSync(p)),
+  deleteSession(sessionId) {
+    // No delete command: remove the session's file and/or dir. Never touch session-store.db (the CLI
+    // tolerates index rows without files, and fleet has no SQLite).
+    let removed = false;
+    for (const p of copilotSessionPaths(sessionId)) {
+      try { if (fs.existsSync(p)) { fs.rmSync(p, { recursive: true, force: true }); removed = true; } } catch {}
+    }
+    return removed;
+  },
+  parser: vi => (vi || unknownVi(COPILOT)).on('copilot.json-stream') ? copilotJsonParser() : { whole: normalizeCopilotOutput },
+  cleanStderr: cleanCopilotStderr,
+  prepareRun(opts, vi) {
+    vi = vi || unknownVi(COPILOT);
+    if (vi.on('copilot.session-id')) {
+      const id = opts.resumeId || crypto.randomUUID();
+      return opts.resumeId ? { sessionId: id } : { args: { newSessionId: id }, sessionId: id };
+    }
+    let dir;
+    try { dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-copilot-')); }
+    catch (e) { throw new Error(`cannot create a log dir for copilot: ${e.message}`); }
+    return {
+      args: { logDir: dir },
+      discover: () => copilotSessionFromLogDir(dir),
+      cleanup: () => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch {} },
+    };
+  },
+  prompt: 'argv',
+  acp: { feature: 'copilot.acp', head: () => ['--acp', '--allow-all-tools'], steps: ['model', 'effort', 'context', 'writable', 'mcp'] },
+  // Copilot has no strict mode: it loads its user config, a trusted workspace's .mcp.json, plugins and built-ins.
+  // So fleet asks Copilot which servers it has and turns off by name every one not chosen. Built-ins stay off
+  // (--disable-builtin-mcps wins over --enable-mcp-server), so choosing one is refused.
+  check(spec) {
+    if (!spec.mcp) return null;
+    let defined;
+    try { defined = spec.copilotMcpDefined || copilotMcpDefined(spec.cwd); } catch (e) { return { code: 1, head: e.message, hint: '  Fix `copilot mcp list` first, or drop --mcp/--mcp-config.' }; }
+    const builtin = spec.mcp.selected.filter(n => defined[n] === 'builtin' && !Object.hasOwn(spec.mcp.servers, n));
+    if (builtin.length) return { code: EXIT_UNSUPPORTED, head: `can't select Copilot built-in MCP server${builtin.length > 1 ? 's' : ''} ${builtin.join(', ')}: fleet turns Copilot's built-ins off whenever --mcp/--mcp-config is given, and Copilot can't turn one back on. Nothing was started.`,
+      hint: '  Drop it from --mcp, or run without --mcp/--mcp-config (Copilot then loads its usual servers).' };
+    const missing = spec.mcp.selected.filter(n => !Object.hasOwn(defined, n) && !Object.hasOwn(spec.mcp.servers, n));
+    return missing.length ? { code: 1, head: `unknown MCP server${missing.length > 1 ? 's' : ''} for copilot: ${missing.join(', ')} (copilot mcp list has: ${Object.keys(defined).join(', ') || 'none'})`,
+      hint: '  Add it to your Copilot config (copilot mcp add), pass its definition with --mcp-config, or drop it from --mcp.' } : null;
+  },
+  mcpOwnDefinitions: true,
+  // Built-ins are left out: fleet can't turn one on (see check).
+  mcpNames: cwd => Object.entries(copilotMcpDefined(cwd)).filter(([, src]) => src !== 'builtin').map(([n]) => n),
+  head: (task, vi) => (vi || unknownVi(COPILOT)).on('copilot.json-stream')
+    ? ['-p', task, '--allow-all-tools', '--no-color', '--output-format', 'json']
+    : ['-p', task, '-s', '--allow-all-tools', '--no-color'],
+  steps: [
+    ['model', m => ['--model', m]],
+    ['effort', (e, s, vi) => vi.on('copilot.reasoning-effort') ? ['--reasoning-effort', e] : []],
+    ['context', (x, s, vi) => vi.on('copilot.context') ? ['--context', x === 'long' ? 'long_context' : 'default'] : []],
+    ['writable', w => w ? [] : ['--deny-tool', 'shell', '--deny-tool', 'write', '--disable-builtin-mcps']],
+    // copilotMcpDefined is preset by tests; a real run asks Copilot (check already did, so this is cached).
+    ['mcp', (sel, s) => {
+      const defined = Object.keys(s.copilotMcpDefined || copilotMcpDefined(s.cwd));
+      const off = [...new Set([...sel.others, ...defined])].filter(n => !sel.selected.includes(n));
+      return [
+        ...(s.writable ? ['--disable-builtin-mcps'] : []), // read-only already passed it
+        ...(sel.whole ? ['--additional-mcp-config', '@' + sel.file] : Object.keys(sel.servers).length ? ['--additional-mcp-config', JSON.stringify({ mcpServers: sel.servers })] : []),
+        ...sel.selected.flatMap(n => ['--enable-mcp-server', n]), ...off.flatMap(n => ['--disable-mcp-server', n])];
+    }],
+    ['newSessionId', id => ['--session-id', id]],
+    ['logDir', d => ['--log-dir', d]],
+    ['resume', (id, s, vi) => vi.on('copilot.session-id') ? ['--session-id', id] : ['--resume', id]],
+  ],
+  text: {
+    refusals: {
+      'send': ctx => ({
+        head: `can't message '${ctx.name}': fleet can deliver to a Copilot agent only while it runs a task started with \`fleet spawn copilot --bg\` (copilot >= 1.0.107); Copilot CLI has no way to reach other Copilot sessions. Nothing was sent.`,
+        hint: `  Instead: start a Copilot agent with the message as its task:\n    fleet spawn copilot ${JSON.stringify(ctx.message)}${ctx.from ? ' --from ' + ctx.from : ''}`,
+      }),
+      'send-running': ctx => ({
+        head: `can't message running Copilot agent '${ctx.name}': Copilot CLI can't take new input mid-run. Nothing was sent.`,
+        hint: `  Instead: stop it and continue with the extra instruction (prior work is kept):\n    fleet stop ${ctx.name} && fleet resume ${ctx.name} ${JSON.stringify(ctx.message)}`,
+      }),
+      // Retain the exported refusalMessage() legacy result; commands use the feature gate.
+      'effort': ctx => ({
+        head: `--effort isn't supported for copilot (Copilot CLI has no reasoning-effort setting).`,
+        hint: `  Drop --effort, or pick a model with --model.`,
+      }),
+      'register': ctx => ({
+        head: "copilot sessions can't be registered as message targets (no live delivery — see `fleet doctor`).",
+        hint: `  Copilot works with fleet as a spawned agent: fleet spawn copilot "<task>"`,
+      }),
+    },
+    sessionGone: id => `its Copilot session ${id} no longer exists under ${path.join(copilotStateRoot(), 'session-state')} (Copilot would silently start an empty session instead)`,
+    noProgress: '   (Copilot CLI reports no live progress; output appears when the run finishes)\n',
+    help: [
+      "  • copilot: spawn (fg/--bg), resume, clean and workflow agent(p, {vendor:'copilot'}) work. send works only for",
+      "    a running 'fleet spawn copilot --bg' agent (ACP, copilot >= 1.0.107); register doesn't. --effort, --context",
+      "    and live progress in status need copilot >= 1.0.107. --sandbox read-only for copilot is a tool deny list, not an OS sandbox.",
+    ],
+    doctor: [
+      'fleet can message a Copilot agent only while it runs a --bg task fleet started (ACP, feature copilot.acp, copilot >= 1.0.107); interactive Copilot sessions cannot be messaged or registered. Live progress needs copilot >= 1.0.107 (JSON event stream).',
+      '--sandbox read-only for copilot denies its shell and file-write tools and its built-in MCP servers. It is a tool deny list, not an OS sandbox: MCP servers you configured yourself stay available.',
+    ],
+  },
+};
+const OPENCODE_ID_RE = /^ses_[0-9A-Za-z]{26}$/;
+function ocId(id) { return typeof id === 'string' && OPENCODE_ID_RE.test(id); }
+const OPENCODE_ID_CHARS = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
+// Same shape as OpenCode's descending ids: 12 hex of inverted ms*4096+counter,
+// then 14 random base62 characters. `run -s <id>` creates exactly this id.
+function opencodeSessionId(now = Date.now()) {
+  const value = ~(BigInt(now) * 0x1000n + BigInt(crypto.randomInt(1, 0x1000))) & 0xffffffffffffn;
+  return 'ses_' + value.toString(16).padStart(12, '0') + Array.from(crypto.randomBytes(14), b => OPENCODE_ID_CHARS[b % 62]).join('');
+}
+function opencodeSplitModel(model) { return model ? model.split('#') : []; }
+const OPENCODE_READ_ONLY_AGENT = 'fleet-read-only';
+const OPENCODE_WRITE_AGENT = 'build';
+const OPENCODE_READ_ONLY = { mode: 'primary', description: 'fleet --sandbox read-only: may only read, glob and grep',
+  permissions: [
+    { action: '*', resource: '*', effect: 'deny' },
+    { action: 'read', resource: '*', effect: 'allow' },
+    { action: 'glob', resource: '*', effect: 'allow' },
+    { action: 'grep', resource: '*', effect: 'allow' },
+    { action: 'read', resource: '*.env', effect: 'deny' },
+    { action: 'read', resource: '*.env.*', effect: 'deny' },
+    { action: 'read', resource: '*.env.example', effect: 'allow' },
+  ] };
+// Preserve the user's JSON object; override only fleet's read-only agent. Non-JSON fails closed.
+function opencodeConfigContent(env = process.env) {
+  let cfg = {};
+  if (env.OPENCODE_CONFIG_CONTENT != null && env.OPENCODE_CONFIG_CONTENT.trim()) {
+    try { cfg = JSON.parse(env.OPENCODE_CONFIG_CONTENT); } catch { cfg = null; }
+    if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) throw new Error("OPENCODE_CONFIG_CONTENT is not a JSON object, so fleet can't add its read-only agent to it");
+  }
+  return JSON.stringify({ ...cfg, agents: { ...(cfg.agents || {}), [OPENCODE_READ_ONLY_AGENT]: OPENCODE_READ_ONLY } });
+}
+const OPENCODE_ENV = { OPENCODE_DISABLE_AUTOUPDATE: '1', FLEET_OPENCODE_OWNED: '1' };
+function opencodeCli(args, capture = false) {
+  const r = spawnSync(OPENCODE.bin, args, { encoding: 'utf8', stdio: capture ? ['ignore', 'pipe', 'pipe'] : 'ignore', timeout: 20000, env: { ...process.env, ...OPENCODE_ENV } });
+  if (!capture) return r;
+  if (r.error || r.status !== 0) throw Object.assign(r.error || new Error(`opencode exited ${r.status}`), { stdout: r.stdout, stderr: r.stderr });
+  return r.stdout;
+}
+function opencodeConfigDir() { return process.env.OPENCODE_CONFIG_DIR || path.join(process.env.XDG_CONFIG_HOME || path.join(HOME, '.config'), 'opencode'); }
+function opencodeServiceFile() { return path.join(process.env.XDG_STATE_HOME || path.join(HOME, '.local', 'state'), 'opencode', 'service.json'); }
+// The shared background service, or null. Reads only url+pid; the password is never kept.
+function opencodeService() {
+  let o;
+  try { o = JSON.parse(fs.readFileSync(opencodeServiceFile(), 'utf8')); } catch { return null; }
+  if (!o || typeof o.url !== 'string' || !Number.isInteger(o.pid) || o.pid <= 0) return null;
+  try { process.kill(o.pid, 0); } catch (e) { if (e.code !== 'EPERM') return null; }
+  return { url: o.url, pid: o.pid };
+}
+function opencodeApiError(e, id) {
+  if (e.code === 'E2BIG') return new Error('message too large to pass as an opencode api argument (ARG_MAX)');
+  const out = `${e.stdout || ''}\n${e.stderr || ''}`;
+  if (/SessionNotFoundError|HTTP 404/.test(out)) return new Error(`opencode session ${id} is not on the opencode background service (it was deleted, or it runs on a private server: a fleet-run agent or an \`opencode --standalone\` session)`);
+  if (/rejected the password/.test(out)) return new Error('the opencode background service rejected its saved password; restart it with: opencode service stop');
+  return new Error(`opencode api failed: ${String(e.stderr || e.message || e).trim().split('\n')[0]}`);
+}
+function deliverToOpencode(rec, payload) {
+  const id = rec.sessionId;
+  if (!ocId(id)) throw new Error(`opencode session '${rec.name}' has no valid session id (ses_…)`);
+  if (!opencodeService()) throw new Error('the opencode background service is not running, so no interactive opencode session can receive messages (open opencode, or run: opencode service start)');
+  try { JSON.parse(opencodeCli(['api', 'session.get', '--param', `sessionID=${id}`], true)); } catch (e) { throw e instanceof SyntaxError ? new Error('opencode api session.get gave an unreadable reply') : opencodeApiError(e, id); }
+  let reply;
+  try { reply = JSON.parse(opencodeCli(['api', 'session.prompt', '--param', `sessionID=${id}`, '--data', JSON.stringify({ text: payload, delivery: 'queue' })], true)); }
+  catch (e) { throw e instanceof SyntaxError ? new Error('opencode api session.prompt gave an unreadable reply; delivery unconfirmed') : opencodeApiError(e, id); }
+  if (!reply || !reply.data || !reply.data.id) throw new Error('opencode api session.prompt gave no message id; delivery unconfirmed');
+}
+const OPENCODE_PLUGIN_MARK = '// fleet-managed: opencode self-register v3';
+function opencodePluginSource(node, fleet, env) {
+  return `${OPENCODE_PLUGIN_MARK}
+// Written by \`fleet install-hooks\`; re-running it overwrites this file. Delete this directory to stop
+// registering opencode sessions with fleet. Registers each new top-level session on the background
+// service so \`fleet send\` can reach it. Never blocks or fails the session.
+import { execFile } from "node:child_process";
+const NODE = ${JSON.stringify(node)}, FLEET = ${JSON.stringify(fleet)}, ENV = ${JSON.stringify(env)};
+export default {
+  id: "fleet.register",
+  setup(ctx) {
+    const registered = new Set();
+    void (async () => {
+      try {
+        for await (const e of ctx.event.subscribe({ types: ["session.created", "session.execution.started"] })) {
+          const d = (e && e.data) || {};
+          if (typeof d.sessionID !== "string" || d.parentID || registered.has(d.sessionID)) continue;
+          try {
+            // schema/src/session-event.ts: execution.started has only sessionID; created has parentID.
+            // In a plugin, ctx.session.get returns Session.Info itself (opencode 2.2.7, observed live); the HTTP API
+            // wraps it as {data}. Accept both so a sub-agent session (parentID) is never registered.
+            if (e.type === "session.execution.started") { const s = await ctx.session.get({ sessionID: d.sessionID }); if ((s && s.data ? s.data : s || {}).parentID) continue; }
+            registered.add(d.sessionID);
+            const child = execFile(NODE, [FLEET, "register-hook", "--vendor", "opencode"],
+              { timeout: 10000, env: { ...process.env, ...ENV } }, err => { if (err) registered.delete(d.sessionID); });
+            child.on("error", () => {});
+            child.stdin.on("error", () => {});
+            child.stdin.end(JSON.stringify({ session_id: d.sessionID, cwd: (d.location && d.location.directory) || ctx.location.directory, source: e.type }));
+          } catch { registered.delete(d.sessionID); }
+        }
+      } catch {}
+    })();
+  },
+};
+`;
+}
+function opencodeJsonParser() {
+  let failed = false, final = '', step = [], cost = null;
+  const usage = { input_tokens: 0, output_tokens: 0, reasoning_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 };
+  const base = ctx => ({ vendor: 'opencode', name: ctx.name });
+  return {
+    line(line, ctx) {
+      let o;
+      try { o = JSON.parse(line); } catch { return line.trim() ? [{ kind: 'log', ...base(ctx), text: line.trim() }] : []; }
+      if (!o || typeof o !== 'object' || Array.isArray(o)) return [];
+      const ev = [], part = o.part || {};
+      if (typeof o.sessionID === 'string' && OPENCODE_ID_RE.test(o.sessionID) && o.sessionID !== ctx.sessionId) {
+        ctx.sessionId = o.sessionID; ev.push({ kind: 'session', ...base(ctx), sessionId: o.sessionID });
+      }
+      if (o.type === 'step_start') step = [];
+      else if (o.type === 'text' && part.text) { step.push(part.text); ev.push({ kind: 'assistant_text', ...base(ctx), text: part.text }); }
+      else if (o.type === 'reasoning' && part.text) ev.push({ kind: 'reasoning', ...base(ctx), text: part.text });
+      else if (o.type === 'tool_use') {
+        const st = part.state || {}, input = st.input || {}, tool = part.tool || 'tool';
+        ev.push({ kind: 'tool_begin', ...base(ctx), tool, text: String(input.command ?? st.title ?? JSON.stringify(input)).slice(0, 120) },
+          { kind: 'tool_end', ...base(ctx), tool, ok: st.status === 'completed' });
+      } else if (o.type === 'step_finish') {
+        const t = part.tokens || {};
+        usage.input_tokens += t.input || 0; usage.output_tokens += t.output || 0; usage.reasoning_tokens += t.reasoning || 0;
+        usage.cache_read_tokens += t.cache?.read || 0; usage.cache_write_tokens += t.cache?.write || 0;
+        if (typeof part.cost === 'number') cost = (cost || 0) + part.cost;
+        if (step.length) final = step.join('\n');
+      } else if (o.type === 'retry') ev.push({ kind: 'log', ...base(ctx), text: `retry ${o.attempt ?? ''}: ${o.error?.message || ''}`.trim() });
+      else if (o.type === 'background_wait') ev.push({ kind: 'log', ...base(ctx), text: `waiting for ${(o.jobs || []).length} background job(s)` });
+      else if (o.type === 'error') { failed = true; ev.push({ kind: 'turn_failed', ...base(ctx), text: [o.error?.type, o.error?.message].filter(Boolean).join(': ') || 'error' }); }
+      return ev;
+    },
+    // A turn finishes on process exit; signals can exit without a JSON error record.
+    end(code, ctx) {
+      if (failed) return [];
+      if (code === 0 && final) return [{ kind: 'turn_complete', ...base(ctx), usage: { ...usage }, costUsd: cost, finalText: final }];
+      const why = code === 0 ? 'opencode returned an empty answer' : code === 130 ? 'opencode was interrupted (SIGINT)'
+        : code === 143 ? 'opencode was stopped (SIGTERM)' : code == null ? 'opencode was stopped by a signal' : `opencode exited ${code}`;
+      return [{ kind: 'turn_failed', ...base(ctx), text: why }];
+    },
+  };
+}
+const OPENCODE = {
+  id: 'opencode', displayName: 'OpenCode', color: '\x1b[38;5;43m', bin: 'opencode',
+  caps: { spawn: true, resume: true, liveMessaging: true, joinLive: true, steerOwned: true, liveProgress: true, effort: true, nativeEphemeral: false, sandbox: 'agent-permissions', context: false },
+  testedVersions: { min: '2.2.7', max: '2.2.7' },
+  helpArgs: ['run', '--help'],
+  sessionIdPattern: OPENCODE_ID_RE,
+  shortId: (id, n) => String(id || '').replace(/[^A-Za-z0-9]/g, '').slice(-n),
+  features: [
+    { id: 'opencode.run-json', since: '2.2.7', verified: '2.2.7', probe: /choices: default, json/ },
+    { id: 'opencode.standalone', since: '2.2.7', verified: '2.2.7', probe: /--standalone\b/ },
+    { id: 'opencode.session-create', since: '2.2.7', verified: '2.2.7', probe: /or to create if it does not exist/ },
+    { id: 'opencode.model-variant', since: '2.2.7', verified: '2.2.7', probe: /provider\/model#variant/, caps: { effort: true }, param: '--effort', fix: 'opencode upgrade' },
+    { id: 'opencode.archived', since: '2.2.7', verified: '2.2.7', probe: /--archived\b/ },
+    { id: 'opencode.auto', since: '2.2.7', verified: '2.2.7', probe: /--auto\b/ },
+    { id: 'opencode.acp', since: '2.2.7', verified: '2.2.7', caps: { steerOwned: true } },
+    { id: 'opencode.live', since: '2.2.7', verified: '2.2.7', caps: { joinLive: true } },
+  ],
+  env(spec, vi) {
+    const env = { ...OPENCODE_ENV, PWD: path.resolve(spec.cwd || process.cwd()) };
+    if (!spec.writable) env.OPENCODE_CONFIG_CONTENT = opencodeConfigContent();
+    return env;
+  },
+  check(spec) {
+    if (spec.bg && acpEnabled('opencode', vendorInfo('opencode'))) {
+      if (!spec.writable) { try { opencodeConfigContent(); } catch (err) { return { code: 1, head: err.message }; } }
+      return null; // ACP's offered options validate model, effort and mode before any prompt.
+    }
+    if (!vendorInfo('opencode').on('opencode.run-json')) return { code: EXIT_UNSUPPORTED, head: 'opencode needs feature opencode.run-json (fleet has no plain-text parser for opencode).', hint: '  Enable opencode.run-json: remove FLEET_FEATURES opencode.run-json=off; install opencode >= 2.2.7 if needed.' };
+    // Without a private server the run joins the shared service, whose config lacks fleet's read-only agent and the
+    // per-run PWD: --sandbox read-only would silently not apply, so refuse instead of weakening the guarantee.
+    if (!spec.writable && !vendorInfo('opencode').on('opencode.standalone')) return { code: EXIT_UNSUPPORTED, head: "--sandbox read-only for opencode needs feature opencode.standalone (a private server that loads fleet's read-only agent).", hint: '  Enable opencode.standalone (remove FLEET_FEATURES opencode.standalone=off; opencode >= 2.2.7), or use --sandbox workspace-write.' };
+    const m = spec.model, e = spec.effort;
+    if (m && !/^[^-/#][^/#]*\/[^#]+(#[^#]+)?$/.test(m)) return { code: 1, head: `--model '${m}' isn't an OpenCode model reference: use provider/model.`, hint: '  List the models you can use with: opencode models' };
+    if (e && !/^[A-Za-z0-9._-]+$/.test(e)) return { code: 1, head: `invalid --effort '${e}' for opencode.`, hint: '  Use a variant name such as low, medium or high.' };
+    if (e && !m) return { code: EXIT_UNSUPPORTED, head: "--effort for opencode needs --model provider/model (OpenCode applies effort as a #variant of an explicit model).", hint: '  Add --model <provider/model>, or drop --effort.' };
+    if (e && m.includes('#')) return { code: 1, head: `--model '${m}' already names a variant; drop --effort or the #variant.`, hint: '' };
+    if (!spec.writable) { try { opencodeConfigContent(); } catch (err) { return { code: 1, head: err.message + '.', hint: '  Unset OPENCODE_CONFIG_CONTENT or make it plain JSON, or use --sandbox workspace-write.' }; } }
+    return null;
+  },
+  prompt: 'stdin',
+  acp: {
+    feature: 'opencode.acp', head: () => ['acp'], steps: [],
+    configure(spec) {
+      const out = [], [model, variant] = opencodeSplitModel(spec.model);
+      const effort = spec.effort || variant;
+      if (model) out.push({ configId: 'model', value: model, flag: '--model' });
+      if (effort) out.push({ configId: 'effort', value: effort, flag: '--effort' });
+      out.push({ configId: 'mode', value: spec.writable ? OPENCODE_WRITE_AGENT : OPENCODE_READ_ONLY_AGENT, flag: '--sandbox' });
+      return out;
+    },
+    permission(options, spec) {
+      const pick = re => options.find(o => re.test(o.kind || ''));
+      const o = spec.writable ? (pick(/^allow_once$/) || pick(/^allow/)) : pick(/^reject/);
+      return o ? { outcome: 'selected', optionId: o.optionId } : { outcome: 'cancelled' };
+    },
+  },
+  head: (task, vi) => ['run', ...((vi || unknownVi(OPENCODE)).on('opencode.standalone') ? ['--standalone'] : []), '--format', 'json'],
+  steps: [
+    ['model', (m, s, vi) => ['-m', s.effort && vi.on('opencode.model-variant') ? `${m}#${s.effort}` : m]],
+    ['writable', (w, s, vi) => w ? ['--agent', OPENCODE_WRITE_AGENT, ...(vi.on('opencode.auto') ? ['--auto'] : [])] : ['--agent', OPENCODE_READ_ONLY_AGENT]],
+    ['keep', (k, s, vi) => s.resume || s.persist === 'keep' || !vi.on('opencode.archived') ? [] : ['--archived']],
+    ['newSessionId', id => ['-s', id]],
+    ['resume', id => ['-s', id]],
+  ],
+  prepareRun(opts, vi) {
+    vi = vi || unknownVi(OPENCODE);
+    if (opts.resumeId) return { sessionId: opts.resumeId };
+    if (!vi.on('opencode.session-create')) return {}; // the parser discovers the first record's sessionID
+    const id = opencodeSessionId();
+    return { args: { newSessionId: id }, sessionId: id };
+  },
+  // Unknown (missing binary, timeout) counts as found: resume then fails visibly.
+  sessionExists(id) { const r = opencodeCli(['api', '--standalone', 'session.get', '--param', `sessionID=${id}`]); return r.error || r.status == null ? true : r.status === 0; },
+  deleteSession(id) { const r = opencodeCli(['session', 'delete', '--standalone', id]); return !r.error && r.status === 0; },
+  parser: () => opencodeJsonParser(),
+  deliver: deliverToOpencode,
+  _test: { sessionId: opencodeSessionId, jsonParser: opencodeJsonParser, configContent: opencodeConfigContent },
+  reachable: rec => ocId(rec.sessionId) && !!opencodeService(),
+  recordStatus: rec => ({ live: opencodeService() ? null : false, detail: rec.sessionId || '' }),
+  address: rec => rec.sessionId,
+  resolve: target => ocId(target) ? { name: target, vendor: 'opencode', sessionId: target } : null,
+  keptReachable: false,
+  self: {
+    detect: env => !!env.OPENCODE_SESSION_ID,
+    fromEnv(opts, env) {
+      if (env.FLEET_OPENCODE_OWNED === '1' && !opts.session) throw new Error('this opencode session is a fleet-run agent on a private server and cannot be registered; message it with: fleet send <handle> "..."');
+      const sessionId = opts.session || env.OPENCODE_SESSION_ID || null;
+      if (!ocId(sessionId)) throw new Error('cannot identify this opencode session (no valid $OPENCODE_SESSION_ID). Run this from an opencode shell tool, or pass --session <ses_…>.');
+      return { sessionId };
+    },
+    fromHook: hook => ocId(hook.session_id) ? {} : null,
+  },
+  installHooks(selfBin, block, dryRun) {
+    const done = [], dir = path.join(opencodeConfigDir(), 'plugins', 'fleet-register'), file = path.join(dir, 'index.js');
+    const src = opencodePluginSource(process.execPath, path.resolve(selfBin), process.env.FLEET_DATA_DIR ? { FLEET_DATA_DIR: process.env.FLEET_DATA_DIR } : {});
+    let cur = null; try { cur = fs.readFileSync(file, 'utf8'); } catch {}
+    if (cur !== null && !/^\/\/ fleet-managed: opencode self-register v\d+\n/.test(cur)) done.push(`SKIP ${file}: exists and is not fleet's (left untouched)`);
+    else if (cur === src) done.push(`opencode self-register plugin already present → ${file}`);
+    else if (dryRun) done.push(`would write opencode self-register plugin → ${file}`);
+    else { fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(file, src, { mode: 0o600 }); done.push(`opencode self-register plugin ${cur === null ? '→' : 'updated →'} ${file}`); }
+    const agents = path.join(opencodeConfigDir(), 'AGENTS.md');
+    if (!dryRun) { try { fs.mkdirSync(path.dirname(agents), { recursive: true }); upsertBlock(agents, block); done.push(`fleet block → ${agents}`); } catch (e) { done.push(`SKIP ${agents}: ${e.message}`); } }
+    else done.push(`would upsert block → ${agents}`);
+    const manual = '\n' + c('bold', 'opencode side:') + '\n' + c('dim', '  The plugin loads lazily per location; a first session missed at creation registers on its first turn. If the service is running now, restart it when idle: opencode service stop (the next opencode TUI starts it again).\n  Sessions started with --standalone use a private server and are never registered.\n');
+    return { done, manual };
+  },
+  text: {
+    refusals: {
+      'context': () => ({
+        head: "--context default isn't supported for opencode (OpenCode takes its context limit from limit.context in its provider config; fleet can't choose a window for one run).",
+        hint: '  Drop --context, or set limit.context for the model in opencode.json.',
+      }),
+      'send': () => ({
+        head: 'opencode live messaging is disabled (feature opencode.live off).',
+        hint: '  Remove FLEET_FEATURES opencode.live=off.',
+      }),
+      'send-running': ctx => ({
+        head: `can't message running OpenCode agent '${ctx.name}': ACP steering is unavailable (requires opencode >= 2.2.7 and feature opencode.acp on). Nothing was sent.`,
+        hint: `  Instead: stop it and continue with the extra instruction (prior work is kept):\n    fleet stop ${ctx.name} && fleet resume ${ctx.name} ${JSON.stringify(ctx.message)}`,
+      }),
+      'register': () => ({
+        head: 'opencode live messaging is disabled (feature opencode.live off).',
+        hint: '  Remove FLEET_FEATURES opencode.live=off.',
+      }),
+      'mcp': () => ({
+        head: "--mcp/--mcp-config aren't supported for opencode (fleet has no verified way to choose an OpenCode run's MCP servers). Nothing was started.",
+        hint: '  Drop --mcp/--mcp-config, or configure MCP servers in opencode.json.',
+      }),
+    },
+    sessionGone: id => `its OpenCode session ${id} no longer exists (opencode api session.get can't find it; opencode would silently start an empty session with that id instead)`,
+    help: [
+      "  • opencode: spawn (fg/--bg), resume, clean and workflow agent(p, {vendor:'opencode'}) work. --model must be",
+      "    provider/model; --effort becomes its #variant and needs --model; --context default is refused. --sandbox",
+      "    read-only is a fleet-defined OpenCode agent limited to read/glob/grep, not an OS sandbox.",
+      "  • opencode: --bg agents run over ACP (opencode acp): fleet send <handle> interrupts the current turn; --queue waits.",
+      "  • opencode: send/register work for interactive sessions on the opencode background service (fleet install-hooks adds a self-register plugin); --standalone sessions can't be reached.",
+    ],
+    doctor: [
+      'fleet runs opencode with --standalone (a private server per run), so your background service\'s config and version never apply to spawned agents; sessions are archived unless --persist keep, and deleted with `opencode session delete` per lifetime.',
+      '--sandbox read-only for opencode is a fleet-defined agent (fleet-read-only, via OPENCODE_CONFIG_CONTENT) allowing only read/glob/grep; workspace-write is the build agent with --auto. Neither is an OS sandbox.',
+      'OpenCode --bg agents use ACP (feature opencode.acp, >= 2.2.7). Model, effort and mode are configured over the wire before prompting; fleet send interrupts by default, --queue waits. ACP usage reports session cost so far.',
+      'Fleet messages through opencode api session.prompt on the shared service. This needs the service running, and fleet reads only url/pid from service.json. An idle session is woken; a busy one gets the message after its current turn.',
+      'Sessions on a private server (--standalone, and every fleet-run agent) cannot be messaged. The one exception is a fleet --bg agent, through fleet send <handle>.',
+      `The opencode plugin lives at ${path.join(opencodeConfigDir(), 'plugins', 'fleet-register', 'index.js')}. It registers top-level sessions on creation or their first turn, recovering the first session after lazy loading; resumed sessions stay registered by id.`,
+    ],
+  },
+};
+const ADAPTERS = { claude: CLAUDE, codex: CODEX, copilot: COPILOT, opencode: OPENCODE };
+// Exported oldest-tested capability rows; capsOf overlays resolved feature gates.
+// Status uses recorded stream support, or these rows for runs predating that field.
+//   joinLive        deliver into a session fleet does not own (Claude socket, `codex queue`)
+//   steerOwned      deliver into a running --bg agent fleet owns
+//   liveMessaging   deprecated alias of joinLive
+//   liveProgress    a headless run streams events while it works
+//   effort          the vendor has a reasoning-effort setting for --effort
+//   nativeEphemeral the vendor can run without saving a session; if not, fleet deletes it after the run
+//   sandbox         what --sandbox maps to
+//   context         fleet can choose the normal context window (long is best effort)
+const VENDOR_CAPS = Object.fromEntries(Object.values(ADAPTERS).map(a => [a.id, a.caps]));
+// ===== vendor adapters: END =====
+
+// ----------------------------------------------------------------------------
+// arg parsing (hand-rolled, no commander dep)
+// ----------------------------------------------------------------------------
+// Flags that take a value — so a value that itself begins with '-' (e.g. a message, or a model
+// name) is consumed as the value instead of being mis-read as the next flag or degrading to `true`.
+const VALUE_FLAGS = new Set(['vendor', 'name', 'session', 'socket', 'token', 'cwd', 'pid', 'from', 'message', 'model', 'effort', 'context', 'sandbox', 'self', 'bin', 'handle', 'task', 'args', 'cap', 'script', 'persist', 'resumeId', 'runCwd', 'mcp', 'mcpConfig']);
+function parseArgs(argv) {
+  const positional = [];
+  const opts = {};
+  let rest = false; // everything after a literal '--' is positional
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (rest) { positional.push(a); continue; }
+    if (a === '--') { rest = true; continue; }
+    if (a.startsWith('--')) {
+      const key = a.slice(2);
+      const camel = key.replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+      if (VALUE_FLAGS.has(camel)) {
+        const next = argv[i + 1];
+        if (next === undefined) die(`option --${key} requires a value`);
+        opts[camel] = next; i++;
+      } else {
+        opts[camel] = true; // genuine boolean flag (--json, --drain, --verbose, --registered-only, --help)
+      }
+    } else positional.push(a);
+  }
+  return { positional, opts };
+}
+
+const HELP = `fleet — bridge Claude and GPT: subagents and live-session messages across Claude Code, Codex, OpenCode and Copilot CLI (daemonless, zero-dependency)
+
+USAGE
+  fleet dashboard [--once] [--json] [--registered-only]
+  fleet doctor
+  fleet list [--json] [--registered-only]
+  fleet register --vendor <${Object.values(ADAPTERS).filter(a => a.deliver).map(a => a.id).join('|')}> --name <n> [--session <id>] [--socket <path>] [--token <t>] [--cwd <d>] [--pid <n>]
+  fleet rename <new-name>              (alias THE CURRENT session now, no restart)
+  fleet send <name> "<message>" [--from <me>] [--queue]
+  fleet spawn <${Object.keys(ADAPTERS).join('|')}> "<task>" [--name <n>] [--model <m>] [--effort <level>] [--context long|default] [--cwd <d>]
+              [--sandbox read-only|workspace-write] [--from <me>] [--bg] [--persist ephemeral|auto|keep]
+              [--mcp <names|none>] [--mcp-config <file>]
+  fleet status [<handle>] [--full] [--json]
+  fleet stop <handle>
+  fleet resume <handle|run-id> ["<extra instructions>"] [--fg] [--mcp <names|none>] [--mcp-config <file>]
+  fleet clean <handle|run-id>... | --all
+  fleet workflow <script.js> [--args <json>] [--cap <n>] [--name <run-id>] [--persist auto|keep|ephemeral]
+  fleet inbox --name <self> [--drain]
+  fleet mcp list [--vendor <v>]
+  fleet install-hooks [--bin <path-to-fleet>] [--dry-run]
+  fleet --help
+
+SESSION LIFETIME (spawn --persist)
+  ephemeral  nothing saved; cannot be resumed.           default for a foreground spawn
+  auto       saved while running, so an interrupted run   default for --bg
+             (auth error, network drop, crash, stop) can be resumed;
+             deleted automatically once it finishes successfully
+  keep       saved and kept forever (shows in the vendor's resume lists).  --keep is shorthand
+
+  interrupted?  fleet status          → shows "interrupted ↻ fleet resume <handle>"
+                fleet resume <handle> → continues in the same saved session (keeps all prior work)
+  done with it? fleet clean <handle>  → removes the run and any saved vendor session (--all for every finished run)
+
+EXIT CODES
+  0 ok   1 error   2 live delivery failed (message queued to the inbox)   3 the vendor can't do this (nothing was done)
+
+NOTES
+  • send to a Claude target wakes a LIVE session via its inbox socket; a Codex target is queued via 'codex queue'.
+  • spawn runs a SUBAGENT. Default = foreground live stream. --bg detaches it; watch with 'fleet status'.
+    Any vendor from any vendor: 'fleet spawn claude' and 'fleet spawn codex' both work from either side.
+${Object.values(ADAPTERS).flatMap(a => a.text && a.text.help || []).join('\n')}
+  • --context long (default) asks for the vendor's 1M-token window where fleet can choose it; 'default' asks
+    for the vendor's normal window (refused where it can't be chosen).
+  • FLEET_FEATURES=<id>=on|off[,...] overrides a detected vendor feature; 'fleet doctor' lists them.
+  • send to a running --bg subagent: queue-based vendors read it at the next turn boundary; ACP agents (Copilot --bg) are interrupted and steered — add --queue to wait for the turn to end.
+  • stop <handle> ends a running subagent now: it reports its partial result (via --from) and exits.
+    With auto/keep the session is kept, so 'fleet resume' can pick it up again.
+  • Finished runs stay readable via 'fleet status' for 1h, then self-prune. Resumable runs are kept until
+    you resume or clean them.
+  • --from <me> routes the subagent's final result back to your session as a message when it finishes.
+  • --mcp a,b|none starts the worker with only those MCP servers, by the names 'fleet mcp list' shows (Claude's
+    come from ~/.claude.json). --mcp-config <file> is your own {"mcpServers": {...}} file instead. Unsupported vendors refuse (exit 3).
+  • workflow runs a JS script with agent()/parallel()/pipeline()/log(). Default --persist auto: if the
+    workflow dies, 'fleet resume <run-id>' re-runs it — finished agents return their saved results
+    instantly, the agent that was mid-run resumes its session, the rest run fresh. On success its journal
+    and agent sessions are deleted (only output.json stays). 'fleet status'/'fleet clean' work on run ids too.
+  • install-hooks wires Claude self-registration + teaches both vendors the CLI (idempotent).
+  Full reference: the installed README.md or fleet --help
+`;
+
+function main() {
+  const argv = process.argv.slice(2);
+  const { positional, opts } = parseArgs(argv);
+  const cmd = positional.shift();
+  if (opts.version) { process.stdout.write(require('./package.json').version + '\n'); return; }
+  if (!cmd || cmd === '--help' || opts.help) { process.stdout.write(HELP); process.exit(0); }
+  // Opportunistic done-scene cleanup (daemonless reaping), except in the writer itself.
+  if (!['_bgrun', 'dashboard', 'doctor', 'list'].includes(cmd)) { try { reapFinishedRuns(); } catch {} }
+  switch (cmd) {
+    case 'register': return cmdRegister(opts);
+    case 'register-hook': return cmdRegisterHook(opts);
+    case 'rename': return cmdRename(positional, opts);
+    case 'list': return cmdList(opts);
+    case 'dashboard': return require('./ui').dashboard(() => ({ sessions: sessionRows(opts), runs: dashboardRuns() }), opts);
+    case 'doctor': return cmdDoctor();
+    case 'mcp': return cmdMcp(positional, opts);
+    case 'send': return cmdSend(positional, opts);
+    case 'spawn': return cmdSpawn(positional, opts);
+    case 'inbox': return cmdInbox(opts);
+    case 'status': return cmdStatus(positional, opts);
+    case 'stop': return cmdStop(positional, opts);
+    case 'resume': return cmdResume(positional, opts);
+    case 'clean': return cmdClean(positional, opts);
+    case 'workflow': return cmdWorkflow(positional, opts);
+    case '_bgrun': return cmdBgRun(opts); // internal: detached background subagent writer
+    case 'install-hooks': return cmdInstallHooks(opts);
+    default: die(`unknown command '${cmd}'. Try: fleet --help`);
+  }
+}
+
+// Run as a CLI when executed directly; export internals when require()'d (for tests).
+if (require.main === module) main();
+else module.exports = { normalizeCodexLine, normalizeClaudeLine, validName, parseArgs, persistMode, buildSpawnCommand, finishSession, workflowCallHash, VENDOR_CAPS, normalizeCopilotOutput, cleanCopilotStderr, copilotSessionFromLogDir, copilotStateRoot, copilotSessionExists, deleteVendorSession, refusalMessage, fromUnreachable, cmdSpawn, ADAPTERS, capsOf, startSpawnChild, vendorInfo, primeVendorInfo, detectVendor, parseVersion, cmpVersion, parseFeatureOverrides, contextOf, mcpSelection, copilotJsonParser, paramRefusal, warnUntested, ACP_INTERRUPTED_NOTE, acpSocketPath, acpEnabled, spawnSpec, buildAcpCommand, acpClient, normalizeAcpUpdate, flushAcpTurn, trackRunState, startAcpChild, openRunSocket, deliverToRun, readRun, claudeSocketDirs, validSessionId, sessionMissing, shortIdOf, uniqueNameFor };
+

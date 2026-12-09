@@ -1,0 +1,44 @@
+{
+  "name": "agent-fleet-cli",
+  "version": "1.0.0",
+  "description": "Bridge Claude Code and Codex CLI: spawn subagents and message live sessions in either direction.",
+  "keywords": [
+    "claude-code",
+    "codex",
+    "subagents",
+    "coding-agents",
+    "multi-agent",
+    "agent-orchestration",
+    "cli",
+    "opencode",
+    "github-copilot"
+  ],
+  "license": "MIT",
+  "homepage": "https://github.com/rojagtap/local-agent-fleet-cli#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/rojagtap/local-agent-fleet-cli.git"
+  },
+  "bugs": {
+    "url": "https://github.com/rojagtap/local-agent-fleet-cli/issues"
+  },
+  "bin": {
+    "fleet": "fleet"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "files": [
+    "fleet",
+    "ui.js",
+    "README.md",
+    "DEPENDENCIES.md",
+    "LICENSE",
+    "docs",
+    "examples"
+  ],
+  "scripts": {
+    "test": "node test.js && node --test tests/*.test.js",
+    "check": "node --check fleet && node --check ui.js"
+  }
+}

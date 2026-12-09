@@ -1,0 +1,37 @@
+# Exuno — Project Configuration
+# All keys are optional — remove any that you leave at the default.
+
+exuno_version: "0.47.0"
+format: 3
+outputs: committed
+
+# Tools: which ones to sync for this project.
+# Each name must match a base tool (see `agentsync list`) or a custom override
+# file under .ai/src/tools/<name>.yaml.
+tools:
+  enabled:
+    - claude
+    - codex
+    - copilot
+
+# Source paths (override if you use a custom layout).
+source:
+  agents: ".ai/src/AGENTS.md"
+  rules: ".ai/src/rules"
+  skills: ".ai/src/skills"
+  commands: ".ai/src/commands"
+  subagents: ".ai/src/agents"
+  tools: ".ai/src/tools"
+
+# Global defaults applied to all tools.
+defaults:
+  enabled: false
+  cleanup: true
+
+# Post-sync shell execution requires EXUNO_ALLOW_POST_SYNC=true outside this file.
+post_sync:
+  skip: false
+
+# .gitignore management.
+gitignore:
+  update: false  # generated agent files are committed so contributors' agents get the context

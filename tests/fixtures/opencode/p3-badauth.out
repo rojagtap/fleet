@@ -1,0 +1,9 @@
+Error: Server at http://127.0.0.1:49374 rejected the password
+    at cli.server-connection.resolve (/$bunfs/root/chunk-4rj7fgbq.js:2:1066)
+    at cli.server-connection.resolve (definition) (/$bunfs/root/chunk-m8vjaf3g.js:2:472)
+    at cli.api (/$bunfs/root/chunk-qjwwap6p.js:7:21641)
+    at cli.api (definition) (/$bunfs/root/chunk-4rj7fgbq.js:2:1026) {
+  [cause]: UnauthorizedError: Authentication required
+      at k (/$bunfs/root/chunk-6wnrm92p.js:13:33775)
+      at <anonymous> (/$bunfs/root/chunk-6wnrm92p.js:2:1153)
+}
