@@ -23,7 +23,7 @@ def zip_payload(path: Path, files: dict[str, bytes], prefix: str) -> None:
 
 def main() -> None:
     DIST.mkdir(exist_ok=True)
-    name, version = CONFIG["name"], CONFIG["version"]
+    name, version = CONFIG.get("artifact", CONFIG["name"]), CONFIG["version"]
     metadata = json.loads((ROOT / "package.json").read_text())
     if metadata["version"] != version:
         raise SystemExit("Package and release versions disagree")

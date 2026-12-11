@@ -1,5 +1,6 @@
 {
-  "name": "agent-fleet-cli",
+  "name": "fleet",
+  "artifact": "agent-fleet-cli",
   "version": "1.0.0",
   "commands": [
     "fleet"

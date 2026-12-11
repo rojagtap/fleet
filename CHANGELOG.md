@@ -13,7 +13,7 @@ First stable release. Not yet published.
 - Copilot `--mcp` now turns off every MCP server `copilot mcp list --json` reports that wasn't chosen (user config, trusted workspace, plugins), not just the ones in `--mcp-config`. `--mcp none` and `--mcp <its own server>` no longer need a file; choosing a Copilot built-in is refused (exit 3).
 - `--sandbox workspace-write` now auto-approves where the vendor supports it: Claude uses `--permission-mode auto` (feature `claude.auto-mode`, else `acceptEdits`) and Codex uses `--approve-for-me` (feature `codex.approve-for-me`, codex >= 0.169.0, else `-s workspace-write`). Read-only mappings are unchanged.
 - Added `--mcp <a,b|none>` and `--mcp-config <file>` to `spawn` and `resume`, and `mcp`/`mcpConfig` to workflow `agent()`, to start a worker with only the chosen MCP servers. Claude, Codex and Copilot map them to their own flags; OpenCode refuses (exit 3). `resume` keeps the saved selection unless overridden.
-- Renamed the package to `agent-fleet-cli` (npm tarball, release ZIP and install directory `share/agent-fleet-cli/<version>`). The command is still `fleet`.
+- The npm package, tarball and release ZIP are named `agent-fleet-cli`. The command and the install directory (`share/fleet/<version>`) are named `fleet`.
 
 - Fixed lost registry updates when fleet processes run at once (session-start hooks, `--bg` writers finishing, `register`/`rename`/`clean`). All registry changes now run under a lock file; a crashed holder's lock is broken automatically.
 - Fixed two sessions starting in the same directory at once claiming the same phonebook name.

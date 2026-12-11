@@ -14,13 +14,13 @@
     "github-copilot"
   ],
   "license": "MIT",
-  "homepage": "https://github.com/rojagtap/local-agent-fleet-cli#readme",
+  "homepage": "https://github.com/rojagtap/fleet#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/rojagtap/local-agent-fleet-cli.git"
+    "url": "git+https://github.com/rojagtap/fleet.git"
   },
   "bugs": {
-    "url": "https://github.com/rojagtap/local-agent-fleet-cli/issues"
+    "url": "https://github.com/rojagtap/fleet/issues"
   },
   "bin": {
     "fleet": "fleet"

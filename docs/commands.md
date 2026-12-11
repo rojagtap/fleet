@@ -881,7 +881,10 @@ How a session gets its phonebook name (via the `register-hook` auto-registration
 1. **You named it explicitly** (`claude --name X`, or `/rename X`): fleet uses that name. (Claude
    exposes it as `CLAUDE_CODE_SESSION_NAME`; Codex has no equivalent env, so pass `--name` to
    `fleet register` if you want a Codex session's explicit name honored.)
-2. **Otherwise**: a stable id-derived name, `<vendor>-<first 8 of session id>` (e.g. `claude-73c82c8c`).
+2. **Otherwise, the folder name**: a session started in `~/projects/backend-api` registers as
+   `backend-api`. A second session in the same folder gets `backend-api-2`, then `-3`, and so on.
+3. **Last resort**: when the folder name gives no valid name, a stable id-derived name,
+   `<vendor>-<first 8 of session id>` (e.g. `claude-73c82c8c`).
 
 OpenCode's creation plugin uses the directory basename when available, with numeric suffixes
 for collisions. Its id-derived fallback uses the last eight alphanumerics of the `ses_` id,
@@ -890,7 +893,7 @@ avoiding the timestamp prefix shared by sessions created close together.
 **Auto-assigned names are not captured.** Both Claude and Codex title a session *from its
 conversation* (e.g. this session became `fleet-cli-broker`), but that happens **after** the session
 starts — it does not exist when the `SessionStart` hook runs, so the phonebook can't use it. Identify
-such sessions by their id-derived name + the `cwd` shown in `fleet list`, or alias one anytime with
+such sessions by their folder-based name + the `cwd` shown in `fleet list`, or alias one anytime with
 `fleet register --name <friendly> --vendor <v> --session <id> …`.
 
 Codex exception: because `fleet list` also reads `~/.codex/session_index.jsonl`, a Codex session's
