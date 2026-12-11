@@ -1,14 +1,11 @@
 # Changelog
 
-## Unreleased
+## 1.0.0
+
+First stable release.
 
 - Aligned project agent configuration with the installed AgentSync/Exuno 0.47.0 engine and regenerated instructions.
 - `install-hooks` now detects and safely merges Codex JSON SessionStart hooks, respects `CODEX_HOME`, and avoids duplicating existing registration hooks. Updated managed instructions for ACP messaging and missing vendor CLIs.
-
-## 1.0.0
-
-First stable release. Not yet published.
-
 - Claude `--mcp <names>` no longer needs `--mcp-config`: fleet takes the chosen definitions from `~/.claude.json` (`mcpServers`) and passes them under `--strict-mcp-config`, as it already selected by name for Codex and Copilot. New `fleet mcp list [--vendor <v>]` prints the names `--mcp` accepts per vendor (names only).
 - Copilot `--mcp` now turns off every MCP server `copilot mcp list --json` reports that wasn't chosen (user config, trusted workspace, plugins), not just the ones in `--mcp-config`. `--mcp none` and `--mcp <its own server>` no longer need a file; choosing a Copilot built-in is refused (exit 3).
 - `--sandbox workspace-write` now auto-approves where the vendor supports it: Claude uses `--permission-mode auto` (feature `claude.auto-mode`, else `acceptEdits`) and Codex uses `--approve-for-me` (feature `codex.approve-for-me`, codex >= 0.169.0, else `-s workspace-write`). Read-only mappings are unchanged.
