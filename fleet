@@ -2789,7 +2789,7 @@ function parseArgs(argv) {
   return { positional, opts };
 }
 
-const HELP = `fleet — bridge Claude and GPT: subagents and live-session messages across Claude Code, Codex, OpenCode and Copilot CLI (daemonless, zero-dependency)
+const HELP = `fleet: one command for every coding agent you use
 
 USAGE
   fleet dashboard [--once] [--json] [--registered-only]

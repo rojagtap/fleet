@@ -1,6 +1,8 @@
 # Local Agent Fleet: one command for every coding agent you use
 
-Let Claude Code, Codex, OpenCode and GitHub Copilot CLI find each other, message each other's live sessions, start each other as subagents, and run together in one workflow. Your agent learns one tool, `fleet`, instead of each vendor's own commands.
+Let Claude Code, Codex and OpenCode find and message each other's live sessions. Start subagents and run workflows with any of them or GitHub Copilot CLI. Copilot messages go only to Fleet-started background workers, not interactive sessions. Your agent learns one tool, `fleet`, instead of each vendor's own commands.
+
+![Claude Code and Codex sessions side by side, sending messages through Fleet.](docs/media/fleet-sessions.gif)
 
 You keep working the way you already do. Open your sessions, then just ask:
 

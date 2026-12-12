@@ -1,7 +1,7 @@
 {
   "name": "agent-fleet-cli",
   "version": "1.0.0",
-  "description": "Bridge Claude Code and Codex CLI: spawn subagents and message live sessions in either direction.",
+  "description": "One command for every coding agent you use.",
   "keywords": [
     "claude-code",
     "codex",

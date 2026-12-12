@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Clarified Copilot messaging limits, updated the package description and help headline, and added the side-by-side sessions demo at the top of the README.
+
 ## 1.0.0
 
 First stable release.
