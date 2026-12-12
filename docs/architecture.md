@@ -127,6 +127,7 @@ Adapter = {
   reachable?(rec): boolean,           // default: true
   resolve?(target): object | null,    // exact unregistered name/id lookup
   recordStatus?(rec): {live: boolean | null, detail: string},
+  reuseDeadNames?: boolean,           // opt into reusing provably dead same-vendor hook names
   address?(rec): string | null,       // dedup fallback after sessionId
   discover?(reg, seen): Row[],        // unregistered session rows; discovered: true
   liveAddress?(): (event) => {
@@ -164,6 +165,9 @@ ctx = {name, sessionId}               // a parser may update ctx.sessionId
 The default `recordStatus` is `{live: rec.sessionId ? null : false,
 detail: rec.sessionId || ''}`. A discovery row has `name`, `vendor`, `live`,
 `detail`, `cwd` and `discovered: true`, with optional `updatedAt`.
+`reuseDeadNames: true` lets automatic hook naming replace a same-vendor entry only when
+`recordStatus(rec).live === false` proves the session is gone. It defaults to off. Only Claude
+enables it: a missing socket means the session is gone; an unavailable shared service does not.
 `liveAddress()` returns a callback; that callback returns an address object or `null`.
 Core adds `[fleet message from X]` before `deliver` transports the payload.
 Core validates session ids (adapter `sessionIdPattern`, default UUID) before deletion or an adapter's resume existence check.

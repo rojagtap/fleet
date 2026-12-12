@@ -883,6 +883,7 @@ How a session gets its phonebook name (via the `register-hook` auto-registration
    `fleet register` if you want a Codex session's explicit name honored.)
 2. **Otherwise, the folder name**: a session started in `~/projects/backend-api` registers as
    `backend-api`. A second session in the same folder gets `backend-api-2`, then `-3`, and so on.
+   A new unnamed Claude session can replace a dead Claude entry whose socket is gone, checking the folder name first, then suffixes in order; live entries and other vendors' entries keep their names.
 3. **Last resort**: when the folder name gives no valid name, a stable id-derived name,
    `<vendor>-<first 8 of session id>` (e.g. `claude-73c82c8c`).
 

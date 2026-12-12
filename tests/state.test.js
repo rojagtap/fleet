@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const net = require('node:net');
 const { spawn, spawnSync } = require('node:child_process');
 
 const FLEET = path.join(__dirname, '..', 'fleet');
@@ -41,9 +42,16 @@ test('concurrent session-start hooks in one directory get distinct names', async
   const s = sandbox(t);
   const cwd = path.join(s.tmp, 'proj');
   const ids = Array.from({ length: 8 }, (_, i) => UUID.replace(/0$/, String(i)));
+  // These sessions are live: missing socket paths represent dead sessions, not collisions.
+  await Promise.all(ids.map(id => new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.once('error', reject);
+    server.listen(path.join(s.tmp, `${id.slice(-1)}.sock`), resolve);
+    t.after(() => new Promise(done => server.close(done)));
+  })));
   await Promise.all(ids.map(id => new Promise(resolve => {
     const ch = spawn(process.execPath, [FLEET, 'register-hook', '--vendor', 'claude'], {
-      env: { ...s.env, CLAUDE_CODE_MESSAGING_SOCKET: path.join(s.tmp, `${id}.sock`) }, stdio: ['pipe', 'ignore', 'ignore'],
+      env: { ...s.env, CLAUDE_CODE_MESSAGING_SOCKET: path.join(s.tmp, `${id.slice(-1)}.sock`) }, stdio: ['pipe', 'ignore', 'ignore'],
     });
     ch.on('close', resolve);
     ch.stdin.end(JSON.stringify({ session_id: id, cwd }));

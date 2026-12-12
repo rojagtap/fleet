@@ -206,11 +206,17 @@ function sanitizeName(s) {
 }
 // Pick a unique name in the registry for THIS session (keyed by sessionId): reuse the existing
 // entry's name if this session is already registered; otherwise take `base`, suffixing -2, -3, …
-// if a DIFFERENT session already holds it. Keeps auto-named sessions collision-free and stable.
+// if a DIFFERENT session already holds it, unless the adapter permits reusing a dead entry.
 function uniqueNameFor(reg, base, sessionId, vendor) {
   for (const k of Object.keys(reg)) if (reg[k] && reg[k].sessionId && reg[k].sessionId === sessionId) return k;
-  if (!reg[base]) return base;
-  for (let i = 2; i < 1000; i++) { const cand = `${base}-${i}`; if (!reg[cand]) return cand; }
+  const a = ADAPTERS[vendor];
+  const available = name => {
+    const rec = reg[name];
+    return !rec || (rec.vendor === vendor && a && a.reuseDeadNames === true
+      && a.recordStatus && a.recordStatus(rec).live === false);
+  };
+  if (available(base)) return base;
+  for (let i = 2; i < 1000; i++) { const cand = `${base}-${i}`; if (available(cand)) return cand; }
   return `${base}-${shortIdOf(vendor, sessionId, 6)}`;
 }
 
@@ -1865,6 +1871,8 @@ const DEFAULT_SELF_VENDOR = 'claude';
 // (spec, vi) => object; absent or empty inherits the environment), versionArgs/tail,
 // prepareRun(opts, vi) -> {args, discover, cleanup, sessionId}, cleanStderr, sessionExists,
 // deliver/reachable/resolve/recordStatus/address/discover/liveAddress/keptReachable,
+// Optional reuseDeadNames: true permits hook naming to replace same-vendor entries when
+// recordStatus reports live === false as proof the session is gone; absent keeps occupied names.
 // Optional _test exposes adapter-local helpers for tests; core never reads it.
 // self.{nameEnv, detect, fromEnv, fromHook}, installHooks -> {done, manual}, text.
 // Optional sessionIdPattern, shortId(id, n), check(spec), parser().end(code, ctx).
@@ -2060,6 +2068,7 @@ const CLAUDE = {
   deliver: deliverToClaude,
   reachable: rec => claudeSocketLive(rec.claudeSocket),
   recordStatus: rec => ({ live: claudeSocketLive(rec.claudeSocket), detail: rec.claudeSocket || '' }),
+  reuseDeadNames: true,
   address: rec => rec.claudeSocket,
   discover(reg, seen) {
     const registeredSockets = new Set(Object.values(reg).map(r => r.claudeSocket).filter(Boolean));

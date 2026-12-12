@@ -157,7 +157,7 @@ Other commands: `fleet list` shows every session Fleet can reach. `fleet rename 
 ## How sessions find each other
 
 1. The session-start hook runs `fleet register-hook`. It records the session's name, vendor, session id and folder in `~/.fleet/registry.json`.
-2. The name is the one you gave it (`FLEET_SESSION_NAME`, or Claude's `--name` / `/rename`). If you gave none, it is the folder name, with `-2`, `-3` added when two sessions share a folder. As a last resort it is `<vendor>-<first 8 characters of the id>`.
+2. The name is the one you gave it (`FLEET_SESSION_NAME`, or Claude's `--name` / `/rename`). If you gave none, it is the folder name, with `-2`, `-3` added when two sessions share a folder; unnamed Claude sessions can reuse names held by dead Claude sessions whose sockets are gone. As a last resort it is `<vendor>-<first 8 characters of the id>`.
 3. `fleet list` also finds sessions that never registered. It looks for live Claude Code inbox sockets and reads Codex's own session index, so Codex's automatic session titles show up too.
 4. `fleet send` looks up the name. Claude gets the message through its inbox socket and wakes up if idle. Codex gets it through `codex queue` and reads it on its next turn. OpenCode gets it through its shared service. If live delivery fails, the message is saved for `fleet inbox`.
 
