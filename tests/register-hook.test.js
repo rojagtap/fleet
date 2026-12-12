@@ -18,18 +18,18 @@ function fixture(t) {
   fs.mkdirSync(data);
   const file = path.join(data, 'registry.json');
   const dead = (vendor = 'claude', sessionId = OLD) => ({
-    vendor, sessionId, claudeSocket: path.join(tmp, 'missing.sock'),
+    vendor, sessionId, cwd: '/work/project', claudeSocket: path.join(tmp, 'missing.sock'),
   });
   return {
     dead,
     seed: reg => fs.writeFileSync(file, JSON.stringify(reg)),
     read: () => JSON.parse(fs.readFileSync(file, 'utf8')),
-    hook(vendor = 'claude', sessionId = NEW, extra = {}) {
+    hook(vendor = 'claude', sessionId = NEW, extra = {}, cwd = '/work/project') {
       const r = spawnSync(process.execPath, [FLEET, 'register-hook', '--vendor', vendor], {
         encoding: 'utf8', timeout: 10000,
         env: { HOME: tmp, PATH: '', FLEET_DATA_DIR: data, FLEET_SOCKET_DIR: tmp,
           CLAUDE_CODE_MESSAGING_SOCKET: path.join(tmp, 'new.sock'), ...extra },
-        input: JSON.stringify({ session_id: sessionId, cwd: '/work/project', source: 'startup' }),
+        input: JSON.stringify({ session_id: sessionId, cwd, source: 'startup' }),
       });
       assert.equal(r.status, 0, r.stderr);
     },
@@ -52,6 +52,16 @@ test('register-hook replaces a dead Claude base name without leaving a suffix', 
   assert.equal(reg.project.sessionId, NEW);
   assert.equal(reg.project.claudeToken, null);
   assert.match(reg.project.claudeSocket, /new\.sock$/);
+});
+
+test('register-hook keeps a dead Claude name from another working directory', t => {
+  const f = fixture(t), old = { ...f.dead(), cwd: '/work/api' };
+  f.seed({ api: old });
+  f.hook('claude', NEW, {}, '/personal/api');
+  const reg = f.read();
+  assert.deepEqual(reg.api, old);
+  assert.equal(reg['api-2'].sessionId, NEW);
+  assert.equal(reg['api-2'].cwd, '/personal/api');
 });
 
 test('register-hook reuses the lowest dead Claude suffix while keeping the live base', async t => {

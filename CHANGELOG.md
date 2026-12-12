@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Updated the README opening and added a tool comparison checked in December 2026.
 - Unnamed Claude sessions now reuse the folder name or lowest suffix held by a dead Claude entry whose inbox socket is gone. Live entries, explicit names, Codex and OpenCode naming are unchanged.
 - Clarified Copilot messaging limits, updated the package description and help headline, and added the side-by-side sessions demo at the top of the README.
 

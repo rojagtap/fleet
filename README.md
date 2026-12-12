@@ -1,6 +1,6 @@
 # Local Agent Fleet: one command for every coding agent you use
 
-Let Claude Code, Codex and OpenCode find and message each other's live sessions. Start subagents and run workflows with any of them or GitHub Copilot CLI. Copilot messages go only to Fleet-started background workers, not interactive sessions. Your agent learns one tool, `fleet`, instead of each vendor's own commands.
+Get Codex and Claude Code working together. Let Claude Code, Codex and OpenCode find and message each other's live sessions, and start any of them, or GitHub Copilot CLI, as subagents and in workflows. Your agent learns one tool, `fleet`, instead of each vendor's own commands.
 
 ![Claude Code and Codex sessions side by side, sending messages through Fleet.](docs/media/fleet-sessions.gif)
 
@@ -170,6 +170,31 @@ Other commands: `fleet list` shows every session Fleet can reach. `fleet rename 
 | Message a running background subagent | yes | yes | yes | yes |
 
 Run `fleet doctor` for the exact features of your installed versions. Details: [vendor setup and permissions](docs/vendor-setup.md).
+
+## How it compares
+
+Checked in December 2026 against each tool's documentation. Messaging here means reaching an already-open interactive session. Starting an agent means creating a new worker. "Not documented" means the docs did not establish support.
+
+| Tool | Message an open session of another vendor | Start another vendor's agent | Direction | Agent CLIs | Resumable mixed-vendor workflows |
+|---|---|---|---|---|---|
+| [Fleet](https://github.com/rojagtap/fleet) | Yes: Claude Code, Codex, OpenCode | Yes | Both ways | Claude Code, Codex, OpenCode, Copilot CLI | Yes: script replay |
+| [OpenAI Codex plugin for Claude Code](https://github.com/openai/codex-plugin-cc) | Not documented | Yes: Codex workers | Claude to Codex | Claude Code, Codex | Not documented |
+| [peer](https://github.com/oesoll/peer) | Yes, if Codex was started through peer | Yes, needs tmux | Both ways | Claude Code, Codex, others | Not documented |
+| [Agent Intercom](https://github.com/dataforxyz/agent-intercom-codex) with [Orc Boss](https://github.com/dataforxyz/orcboss) | Yes: connected adapters | Yes: Orc Boss | Both ways; managed spawning | Pi, Codex, Claude Code, OpenCode | Not documented |
+| [omegacode](https://github.com/SawyerHood/omegacode) | Not documented | Yes | Script to workers | Codex, Claude Code, OpenCode, pi | Yes |
+| Native [`codex queue`](https://developers.openai.com/codex/cli/reference/) | Into Codex only | No | Shell to Codex | Codex | No |
+| [Claude Code agent teams](https://code.claude.com/docs/en/agent-teams) | No: Claude only | No: Claude only | Both ways within Claude | Claude Code | No: Claude only |
+
+Fleet messages open Claude Code, Codex and OpenCode sessions. It also messages Fleet-started background workers across all four CLIs. peer's Codex sessions must start through peer; spawning needs tmux or its companion session manager. Agent Intercom connects sessions through adapters. Orc Boss adds mixed-vendor workers managed from Pi or opt-in OpenCode; its Boss teams and their pause/resume are Pi-only.
+
+### When another tool fits better
+
+- Use the OpenAI Codex plugin for Claude Code if you want Claude to ask Codex for a review with history transfer.
+- Use peer if you need messaging across machines.
+- Use omegacode if you want ready-made workflows with a browser viewer.
+- Use Claude Code agent teams if you only use Claude and want shared tasks and teammate messages.
+
+Fleet combines named live-session messaging, workers across vendors and resumable mixed-vendor JavaScript workflows in one CLI.
 
 ## Good to know
 

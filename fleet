@@ -207,12 +207,12 @@ function sanitizeName(s) {
 // Pick a unique name in the registry for THIS session (keyed by sessionId): reuse the existing
 // entry's name if this session is already registered; otherwise take `base`, suffixing -2, -3, …
 // if a DIFFERENT session already holds it, unless the adapter permits reusing a dead entry.
-function uniqueNameFor(reg, base, sessionId, vendor) {
+function uniqueNameFor(reg, base, sessionId, vendor, cwd) {
   for (const k of Object.keys(reg)) if (reg[k] && reg[k].sessionId && reg[k].sessionId === sessionId) return k;
   const a = ADAPTERS[vendor];
   const available = name => {
     const rec = reg[name];
-    return !rec || (rec.vendor === vendor && a && a.reuseDeadNames === true
+    return !rec || (rec.vendor === vendor && rec.cwd === cwd && a && a.reuseDeadNames === true
       && a.recordStatus && a.recordStatus(rec).live === false);
   };
   if (available(base)) return base;
@@ -338,7 +338,7 @@ function cmdRegisterHook(opts) {
         if (validName(explicit)) name = explicit;
         else {
           const base = sanitizeName(path.basename(cwd));
-          if (base) name = uniqueNameFor(reg, base, sessionId, vendor);
+          if (base) name = uniqueNameFor(reg, base, sessionId, vendor, cwd);
         }
         if (!validName(name)) name = sessionId ? `${vendor}-` + shortIdOf(vendor, sessionId, 8) : '';
         if (!validName(name)) return false; // can't form a safe name → skip quietly
