@@ -43,7 +43,7 @@ fleet doctor
 
 `fleet doctor` shows which vendors it found and what each one supports.
 
-Prefer a release? Download `agent-fleet-cli-1.0.0.zip` from [Releases](https://github.com/rojagtap/fleet/releases), unzip it, and run the same installer. Or run `npm install -g ./agent-fleet-cli-1.0.0.tgz` with the attached tarball. Neither needs a compiler or third-party packages. The package is named `agent-fleet-cli`; the command is `fleet`.
+Prefer a release? Download `agent-fleet-cli-1.0.1.zip` from [Releases](https://github.com/rojagtap/fleet/releases), unzip it, and run the same installer. Or run `npm install -g ./agent-fleet-cli-1.0.1.tgz` with the attached tarball. Neither needs a compiler or third-party packages. The package is named `agent-fleet-cli`; the command is `fleet`.
 
 ## Teach your agents Fleet
 
