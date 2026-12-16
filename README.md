@@ -1,6 +1,6 @@
 # Local Agent Fleet: one command for every coding agent you use
 
-Get Codex and Claude Code working together. Let Claude Code, Codex and OpenCode find and message each other's live sessions, and start any of them, or GitHub Copilot CLI, as subagents and in workflows. Your agent learns one tool, `fleet`, instead of each vendor's own commands.
+Get Claude Code, Codex, OpenCode and GitHub Copilot CLI working together. Claude Code, Codex and OpenCode sessions find and message each other while they are open. Any of the four can run as a subagent, a workflow step or a background worker that you can message while it runs. Copilot CLI is the one limit: an open interactive Copilot session can't receive messages. Your agent learns one tool, `fleet`, instead of each vendor's own commands.
 
 ![Claude Code and Codex sessions side by side, sending messages through Fleet.](docs/media/fleet-sessions.gif)
 
@@ -24,7 +24,7 @@ Fleet puts one interface in front of all of them:
 
 - **One command set for every vendor.** `spawn`, `send`, `status`, `resume` and `workflow` work the same for Claude, Codex, OpenCode and Copilot. Pick the vendor, model, effort and prompt. If a vendor can't do something, Fleet says so (exit code 3) and does nothing.
 - **Sessions find each other by name.** Every new or resumed session registers itself. Ask your agent to "message my reviewer session" and it finds it with `fleet list`. No ids to copy.
-- **Subagents from any vendor.** Claude can start a Codex subagent, Codex can start a Claude subagent, and the result comes back to the session that asked.
+- **Subagents from any vendor.** Claude Code, Codex and OpenCode can each start a subagent from any of the four vendors, Copilot CLI included. For example, Claude starts a Codex subagent, or Codex starts a Claude or Copilot one. The result comes back to the session that asked.
 - **Cross-vendor dynamic workflows.** Claude Code's dynamic workflows run only Claude subagents. Fleet runs the same kind of JavaScript script (`agent()`, `parallel()`, `pipeline()`), and each `agent()` call picks its own vendor, model and effort. Runs can be resumed if they die.
 - **Uses the logins you already have.** Fleet drives the vendor CLIs you are signed in to, so subscription plans work. No API keys, no proxy, no daemon.
 - **Built to grow.** Each vendor is one adapter. When a vendor adds a feature, or you want another agent CLI, it is added once in Fleet and your agents use it the same way.
@@ -61,6 +61,8 @@ This does two things for Claude Code, Codex and OpenCode:
 
 Unrelated hooks and text in those files are left alone. Restart sessions that were already open, and trust the Codex hook if Codex asks.
 
+Copilot CLI gets no hook or block: its interactive sessions can't register with Fleet. Your other agents still start Copilot subagents and workers with `fleet spawn copilot`.
+
 From now on you talk to your agent. It runs Fleet for you.
 
 ## Use it from your agent
@@ -93,7 +95,7 @@ The subagent is a new session with no access to your chat, so your agent gives i
 
 ### Talk to a session that is already open
 
-Open Claude Code in one terminal and Codex in another, as you normally would. Each session registers itself with Fleet, named after its folder (or the name you gave it). Claude Code registers when it starts; Codex after its first message. Then, in Codex:
+Open Claude Code in one terminal and Codex in another, as you normally would. OpenCode works the same way. Each session registers itself with Fleet, named after its folder (or the name you gave it). Claude Code and OpenCode register when they start (OpenCode at the latest on its first turn); Codex after its first message. Copilot CLI sessions can't be reached this way. Then, in Codex:
 
 > Use fleet to say hi to the Claude session. Introduce yourself, and let it know it can message you back the same way.
 
@@ -111,7 +113,7 @@ fleet list                                            # who can I reach?
 fleet send codex-session "What do you think of the retry change?" --from claude-session
 ```
 
-An idle session picks the message up right away. A busy Claude session sees it between steps; a busy Codex session sees it when its current turn ends.
+An idle session picks the message up right away. A busy Claude session sees it between steps; a busy Codex or OpenCode session sees it when its current turn ends. OpenCode sessions must run on OpenCode's shared background service; sessions started with `--standalone` can't be reached.
 </details>
 
 ### Run several agents as one dynamic workflow
@@ -167,7 +169,10 @@ Other commands: `fleet list` shows every session Fleet can reach. `fleet rename 
 |---|---|---|---|---|
 | Spawn subagents, resume, workflows | yes | yes | yes | yes |
 | Message an open interactive session | yes | yes | yes (shared service) | no |
-| Message a running background subagent | yes | yes | yes | yes |
+| Message a running background subagent | yes | yes | yes (over ACP) | yes (over ACP, 1.0.107+) |
+| Session-start hook and Fleet block from `install-hooks` | yes | yes | yes (a plugin) | no |
+| Pick MCP servers per worker (`--mcp`) | yes | yes | no | yes |
+| What `--sandbox read-only` uses | plan permission mode | OS sandbox | Fleet agent limited to read, glob and grep | tool deny list |
 
 Run `fleet doctor` for the exact features of your installed versions. Details: [vendor setup and permissions](docs/vendor-setup.md).
 
