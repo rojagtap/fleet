@@ -1796,7 +1796,7 @@ function cmdClean(args, opts) {
 }
 
 // ----------------------------------------------------------------------------
-// install-hooks — wire self-registration + teach both vendors the CLI exists
+// install-hooks — wire self-registration + teach agents the CLI exists
 // ----------------------------------------------------------------------------
 // This replaces what an MCP server's auto tool-listing would have done: instead of a
 // listener, we (a) register each Claude session automatically at startup via a SessionStart
@@ -1810,28 +1810,31 @@ const FLEET_MARK_END = '<!-- END fleet -->';
 // context per session instead of ~20. The README path is where `fleet install-hooks` generated it.
 const README_PATH = path.join(__dirname, 'README.md');
 function instructionBlock(selfBin) {
+  const vendors = Object.keys(ADAPTERS), live = Object.values(ADAPTERS).filter(a => a.deliver).map(a => a.id);
   return `${FLEET_MARK_BEGIN}
 ## fleet — coordinate coding-agent sessions
 
-\`${selfBin}\` lets you message and spawn across your Claude Code and Codex sessions (either vendor).
-**You already know how to use it from the three commands below — do NOT read the README, run \`--help\`,
-inspect \`~/.fleet/registry.json\`, or otherwise explore how to send a message. Just run these:**
+\`${selfBin}\` starts subagents in any of these CLIs: ${vendors.join(', ')}. It also messages open sessions of: ${live.join(', ')}.
+**You already know how to use it from the four commands below — do NOT read the README, run \`--help\`,
+inspect \`~/.fleet/registry.json\`, or otherwise explore how to use them. Just run these:**
 
+- **Start a subagent:**  \`${selfBin} spawn <${vendors.join('|')}> "<task>" --from <your-own-name>\`
+  → runs a new session that can't see your chat, so give it the paths and facts it needs. Read-only unless you add \`--sandbox workspace-write\`.
 - **List who you can reach:**  \`${selfBin} list\`  →  shows every session by name.
 - **Message another session:**  \`${selfBin} send <name> "<your message>" --from <your-own-name>\`
-  → delivers your text. Target may be Claude OR Codex (Claude wakes on it; Codex queues it via \`codex queue\`).
+  → delivers your text. An idle session wakes on it; a busy one may read it only when its current turn ends.
 - **Read messages sent to you:**  \`${selfBin} inbox --name <your-own-name>\`  (replies also arrive on their own as messages).
 
 Your \`<your-own-name>\` is this session's row in \`${selfBin} list\`. That is the entire everyday surface.
 If a background subagent you started shows \`interrupted\` or \`failed\` in \`${selfBin} status\`, continue it with
 \`${selfBin} resume <handle>\` (same session, prior work kept); when you no longer need a run, \`${selfBin} clean <handle>\`.
 The same \`resume\`/\`clean\` work on a \`fleet workflow\` run id: a resumed workflow skips agents that already finished.
-Advanced commands (\`spawn\`, \`status\`, \`stop\`, \`resume\`, \`clean\`, \`rename\`, \`workflow\`, flags like \`--bg\`/\`--persist\`/\`--model\`/\`--effort\`) are in
-\`${README_PATH}\` — consult it ONLY if you specifically need those, never to learn basic send/list.
+Advanced commands (\`status\`, \`stop\`, \`resume\`, \`clean\`, \`rename\`, \`workflow\`, flags like \`--bg\`/\`--persist\`/\`--model\`/\`--effort\`) are in
+\`${README_PATH}\` — consult it ONLY if you specifically need those, never to learn basic spawn/list/send.
 Use \`${selfBin} doctor\` to see installed vendors and available features. Missing vendor CLIs do not prevent other vendors from working.
 Running fleet-owned ACP background agents accept \`send\` (interrupt and steer) or \`send --queue\` (wait for the current turn).
 Interactive-session messaging requires the target vendor's live messaging support; see the command reference for vendor limits.
-Prefer native SendMessage/ListAgents for Claude↔Claude; use fleet when the other side is Codex.
+Prefer native SendMessage/ListAgents for Claude↔Claude; use fleet when the other side is a different vendor.
 
 **Coordination etiquette.** When asked to work *with* another session ("reach consensus with X, then
 make the change"): COORDINATE, don't redo that session's task. \`list\` → \`send\` your proposal → wait for
@@ -2835,9 +2838,10 @@ EXIT CODES
   0 ok   1 error   2 live delivery failed (message queued to the inbox)   3 the vendor can't do this (nothing was done)
 
 NOTES
-  • send to a Claude target wakes a LIVE session via its inbox socket; a Codex target is queued via 'codex queue'.
+  • send reaches open sessions of: ${Object.values(ADAPTERS).filter(a => a.deliver).map(a => a.id).join(', ')}. A Claude target wakes via its inbox socket;
+    a Codex target is queued via 'codex queue'. Limits for other vendors are listed below.
   • spawn runs a SUBAGENT. Default = foreground live stream. --bg detaches it; watch with 'fleet status'.
-    Any vendor from any vendor: 'fleet spawn claude' and 'fleet spawn codex' both work from either side.
+    Any session can spawn any vendor: ${Object.keys(ADAPTERS).join(', ')}.
 ${Object.values(ADAPTERS).flatMap(a => a.text && a.text.help || []).join('\n')}
   • --context long (default) asks for the vendor's 1M-token window where fleet can choose it; 'default' asks
     for the vendor's normal window (refused where it can't be chosen).
@@ -2854,7 +2858,7 @@ ${Object.values(ADAPTERS).flatMap(a => a.text && a.text.help || []).join('\n')}
     workflow dies, 'fleet resume <run-id>' re-runs it — finished agents return their saved results
     instantly, the agent that was mid-run resumes its session, the rest run fresh. On success its journal
     and agent sessions are deleted (only output.json stays). 'fleet status'/'fleet clean' work on run ids too.
-  • install-hooks wires Claude self-registration + teaches both vendors the CLI (idempotent).
+  • install-hooks wires self-registration + teaches the CLI to: ${Object.values(ADAPTERS).filter(a => a.installHooks).map(a => a.id).join(', ')} (idempotent).
   Full reference: the installed README.md or fleet --help
 `;
 

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- The instructions `install-hooks` writes and `fleet --help` now name every supported CLI, taken from the adapters: which ones can be spawned and which open sessions can be messaged. `spawn` is now one of the everyday commands in the instructions. Run `fleet install-hooks` again to refresh them.
+- Rewrote the README opening around subagents, with a new bill-splitter demo.
+
 ## 1.0.1
 
 - Updated the README opening and added a tool comparison checked in December 2026.
