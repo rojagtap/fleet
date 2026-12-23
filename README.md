@@ -1,33 +1,39 @@
-# Local Agent Fleet: one command for every coding agent you use
+# Fleet: run subagents across coding CLIs
 
-Get Claude Code, Codex, OpenCode and GitHub Copilot CLI working together. Claude Code, Codex and OpenCode sessions find and message each other while they are open. Any of the four can run as a subagent, a workflow step or a background worker that you can message while it runs. Copilot CLI is the one limit: an open interactive Copilot session can't receive messages. Your agent learns one tool, `fleet`, instead of each vendor's own commands.
+Ask your coding agent to start a subagent in **Claude Code, Codex, OpenCode or GitHub Copilot CLI**. The answer comes back to the same chat.
 
-![Claude Code and Codex sessions side by side, sending messages through Fleet.](docs/media/fleet-sessions.gif)
+**All tests pass. Can a second model find what we missed?**
 
-You keep working the way you already do. Open your sessions, then just ask:
+> The tests pass, but I don't trust split_bill. Ask a GPT subagent to check its math, then fix what it finds.
 
-> *"Ask a GPT subagent to work out the math, then use its answer."*
->
-> *"Send my Codex session the failing test and ask what it thinks."*
->
-> *"Run Claude and GPT reviews in parallel and merge them."*
+Split $10 three ways and the code returns $3.33 per person. **That's $9.99.** A Codex subagent spots the lost cents. Claude fixes the split and adds tests, without leaving the original chat.
 
-Your agent finds the other sessions and runs the right Fleet commands itself.
+![Real Claude Code session: two tests pass, Claude starts a Codex subagent through Fleet, Codex reports lost cents, and Claude fixes the split. All six tests pass. Waiting time is sped up.](docs/media/fleet-bill-split.gif)
 
 ## Why Fleet exists
 
-Different models are good at different things. In my experience, Claude is strong at coding, system design and following instructions. GPT models are strong at math, research and writing, and cost less per task. A good split is often: Claude writes a precise spec, GPT does the long work.
+I wanted GPT for the math and research, Claude for the design, and a local model for the straightforward coding. I kept switching terminals and pasting one model's answer into the next chat.
 
-Doing that by hand is painful. You copy text from one chat to the other, look up session ids, and teach each agent how to drive the other vendor's CLI. Each vendor speaks its own dialect (`codex queue`, `claude -p`, Copilot's ACP mode, `opencode run`), and every skill or instruction you add to teach it costs context in every session.
+I built Fleet so I could stay in Claude Code and ask:
 
-Fleet puts one interface in front of all of them:
+> Use Fleet to spin up a team of subagents. Have Sol check the retry math. You design the fix, then have Nemotron implement it and Grok review the diff.
 
-- **One command set for every vendor.** `spawn`, `send`, `status`, `resume` and `workflow` work the same for Claude, Codex, OpenCode and Copilot. Pick the vendor, model, effort and prompt. If a vendor can't do something, Fleet says so (exit code 3) and does nothing.
-- **Sessions find each other by name.** Every new or resumed session registers itself. Ask your agent to "message my reviewer session" and it finds it with `fleet list`. No ids to copy.
-- **Subagents from any vendor.** Claude Code, Codex and OpenCode can each start a subagent from any of the four vendors, Copilot CLI included. For example, Claude starts a Codex subagent, or Codex starts a Claude or Copilot one. The result comes back to the session that asked.
-- **Cross-vendor dynamic workflows.** Claude Code's dynamic workflows run only Claude subagents. Fleet runs the same kind of JavaScript script (`agent()`, `parallel()`, `pipeline()`), and each `agent()` call picks its own vendor, model and effort. Runs can be resumed if they die.
-- **Uses the logins you already have.** Fleet drives the vendor CLIs you are signed in to, so subscription plans work. No API keys, no proxy, no daemon.
-- **Built to grow.** Each vendor is one adapter. When a vendor adds a feature, or you want another agent CLI, it is added once in Fleet and your agents use it the same way.
+For a bigger task, say an order sync that goes over its API limit when a request is retried. Here's who I'd pick for each part of the fix:
+
+| Task | Model and CLI | Why I'd use it here |
+|---|---|---|
+| Investigate | **GPT-6.1 Sol** or **GPT-6 Astra** in Codex | I'd ask Sol to compare the API docs with our retry logic and check the math. If several workers share the limit, I'd ask Astra to work through the worst case. |
+| Design | **Claude Opus 5.5** in Claude Code | Opus already has the project context. I'd have it decide where to enforce the limit so every retry counts, without duplicating the logic in each job. |
+| Implement | **NVIDIA Nemotron 3 Nano** running locally through OpenCode | Once the design is clear, I can hand a local model a small, concrete change: move the check and add a regression test. |
+| Review | **Grok 4.7** in GitHub Copilot CLI | I want a fresh reviewer that didn't write the fix. Can it find a path where the 121st request still gets through? |
+
+These are example choices, not Fleet defaults. Fleet uses the models and logins available in each CLI. For a local model, configure its provider in OpenCode first.
+
+Then comes the bigger question: **we found this bug in the order sync. Which of our other sync jobs have it too?** That's where I'd ask Claude to write a [dynamic workflow](#hunt-for-the-same-bug-across-a-codebase).
+
+If another session already investigated the bug, I can [message it by name](#talk-to-a-session-that-is-already-open) instead of starting another review.
+
+Your agent learns one set of commands. You don't need a separate Fleet API key.
 
 ## Install
 
@@ -69,37 +75,34 @@ From now on you talk to your agent. It runs Fleet for you.
 
 You don't run Fleet yourself. Ask your agent for the result you want, and it uses Fleet. The commands are shown folded below only so you can see what happens.
 
-### Hand part of the work to another vendor
+### Start a subagent in another CLI
 
-In Claude Code, say what you need and who should do it:
+You only need Claude Code and Codex for the bill-splitter demo. Start Claude Code in the project and ask:
 
-> Our API allows 120 requests a minute and each sync makes 7. How many syncs fit in an hour with a 20% safety margin? Have a GPT subagent do the math with fleet, then set `MAX_SYNCS_PER_HOUR` in config.py.
+> The tests pass, but I don't trust split_bill. Ask a GPT subagent to check its math, then fix what it finds.
 
-![Real Claude Code session: you ask for the rate-limit math and name a GPT subagent. Claude starts a Codex subagent with fleet, the answer comes back as a message, and Claude sets the value in config.py. The working time is sped up.](docs/media/fleet-subagent.gif)
-
-Claude starts a Codex subagent, keeps working or waits, gets the answer back as a message, and finishes the task with it. Codex can do the same with `fleet spawn claude`.
+Claude starts Codex as a read-only reviewer and points it to the file. The report comes back to the same session. Claude then edits the code and runs the tests.
 
 <details>
-<summary>What Claude runs</summary>
+<summary>Example command Claude can run</summary>
 
 ```sh
-fleet spawn codex "Math only, no file changes. An API allows 120 requests per minute. Each sync makes 7 requests. \
-  How many whole syncs fit in one hour if we keep a 20% safety margin? Show steps." \
-  --sandbox read-only --name sync-math --from sync-demo
+fleet spawn codex "Check the math of split_bill in bill_split.py. Report any case where the shares do not add up. Do not edit files." \
+  --sandbox read-only --mcp none
 ```
 
-Other options your agent can choose: `--model`, `--effort`, `--sandbox workspace-write` (may edit files), `--mcp docs` (only these MCP servers), `--context long|default`. A background run can be steered with `fleet send <handle> "..."`, stopped with `fleet stop`, and continued after an interruption with `fleet resume`. See [Commands](docs/commands.md).
+To pick a model, your agent can add `--model gpt-6.1-sol` to the Codex command above. Without `--model`, the CLI chooses its default. Other options include `--effort`, `--sandbox workspace-write` (may edit files), `--mcp docs` (only these MCP servers), `--context long|default`. Use `fleet send <handle> "..."` for follow-ups when supported, `fleet stop` to stop a worker and `fleet resume` to continue an interrupted run. See [Commands](docs/commands.md).
 </details>
 
-The subagent is a new session with no access to your chat, so your agent gives it the facts it needs.
+A Fleet subagent is a separate session of the CLI you chose. It doesn't inherit your chat. For a code review, your agent can point it to the files or diff to inspect. For a calculation, the numbers may be enough.
 
 ### Talk to a session that is already open
 
-Open Claude Code in one terminal and Codex in another, as you normally would. OpenCode works the same way. Each session registers itself with Fleet, named after its folder (or the name you gave it). Claude Code and OpenCode register when they start (OpenCode at the latest on its first turn); Codex after its first message. Copilot CLI sessions can't be reached this way. Then, in Codex:
+Open Claude Code in one terminal and Codex in another, as you normally would. For OpenCode, use the shared background service, not `--standalone`. Each session registers itself with Fleet, named after its folder (or the name you gave it). Claude Code and OpenCode register when they start (OpenCode at the latest on its first turn); Codex after its first message. Copilot CLI sessions can't be reached this way. Then, in Codex:
 
 > Use fleet to say hi to the Claude session. Introduce yourself, and let it know it can message you back the same way.
 
-In real work you would ask something like "ask the Codex session what it thinks of the retry change, and agree on a fix with it".
+If a Codex session has already traced the sync failure, ask Claude: "Use Fleet to ask my Codex session which retries bypass the counter. Add a regression test for that case."
 
 ![Real Claude Code (left) and Codex (right) sessions in one project. Codex says hi to the Claude session through fleet and introduces itself. Claude wakes up, replies through fleet by itself, and Codex wakes up to read it. Waiting time is sped up.](docs/media/fleet-sessions.gif)
 
@@ -116,27 +119,63 @@ fleet send codex-session "What do you think of the retry change?" --from claude-
 An idle session picks the message up right away. A busy Claude session sees it between steps; a busy Codex or OpenCode session sees it when its current turn ends. OpenCode sessions must run on OpenCode's shared background service; sessions started with `--standalone` can't be reached.
 </details>
 
-### Run several agents as one dynamic workflow
+### Hunt for the same bug across a codebase
 
-In Claude Code, say:
+One subagent can trace a retry in one job. Now imagine you have 40 sync jobs. Some count every request themselves. Others rely on a shared client that already handles retries. A search for retry loops will flag both.
 
-> Write a fleet workflow where Claude and GPT each review the retry module, and GPT merges their notes. Run it.
+In Claude Code, ask:
+
+> Write and run a Fleet workflow to check every sync job for the same bug. Have OpenCode scan the jobs in parallel. For each suspected bypass, have Codex and Copilot independently try to disprove it. Show me the code paths they agree on and list anything still uncertain. Don't edit the code.
+
+Claude finds the jobs in the repo and writes the workflow in JavaScript. Here's how a run might unfold:
+
+1. **Scan.** Start one OpenCode subagent per job, a few at a time.
+2. **Cross-check.** If the scan flags six jobs, start two fresh reviewers for each of those six, not for all 40. Each follows the retry down to the actual request. Does a shared client count it after all?
+3. **Report.** Show the paths both reviewers found, with file and line references. Separate disagreements and incomplete checks from cases both reviewers ruled out.
+
+This is a **dynamic workflow**. The script handles the branching and keeps the intermediate results. You don't have to read 40 replies and decide which agents to start next.
 
 <details>
-<summary>What Claude writes and runs</summary>
+<summary>Example Fleet script and command</summary>
+
+Claude can pass the job paths it found as `args.jobs`. This script uses each CLI's default model and Fleet's read-only mode. To choose a specific model for a step, pass its CLI model ID, for example `agent(prompt, { vendor: 'codex', model: 'gpt-6.1-sol' })`.
 
 ```js
-// review.wf.js
-const reviews = await parallel([
-  () => agent(`Review ${args.target} for bugs.`, { vendor: 'claude' }),
-  () => agent(`Review ${args.target} for bugs.`, { vendor: 'codex', effort: 'high' }),
-]);
-return await agent(`Merge these reviews:\n${reviews.filter(Boolean).join('\n---\n')}`, { vendor: 'codex' });
+// retry-audit.wf.js
+const scans = await parallel(args.jobs.map(job => () => agent(
+  `Check ${job} for retries that bypass the request limit. Reply with the suspected path and file:line, or exactly CLEAR if ruled out or UNKNOWN if unsure.`,
+  { vendor: 'opencode' }
+)));
+
+const suspects = [];
+const incompleteScans = [];
+args.jobs.forEach((job, i) => {
+  const scan = scans[i]?.trim();
+  if (!scan || scan === 'UNKNOWN') incompleteScans.push(job);
+  else if (scan !== 'CLEAR') suspects.push({ job, scan });
+});
+
+const checks = await parallel(suspects.flatMap(({ job, scan }) =>
+  ['codex', 'copilot'].map(vendor => () => agent(
+    `Try to disprove this claim in ${job}: ${scan}\nTrace the shared client too. Start with BYPASS, COUNTED or UNKNOWN, then cite file:line evidence.`,
+    { vendor }
+  ))
+));
+
+return {
+  incompleteScans,
+  reviews: suspects.map(({ job, scan }, i) => ({
+    job, scan, codex: checks[2 * i]?.trim() || 'UNKNOWN', copilot: checks[2 * i + 1]?.trim() || 'UNKNOWN'
+  }))
+};
 ```
 
 ```sh
-fleet workflow review.wf.js --args '{"target":"src/retry.py"}' --name retry-review
+fleet workflow retry-audit.wf.js --name retry-audit --cap 4 \
+  --args '{"jobs":["src/orders.py","src/inventory.py","src/refunds.py"]}'
 ```
+
+Replace the sample paths with yours. Claude reads the paired reviews and writes the report. Missing answers belong in the uncertain list. Reviewer agreement is a reason to write a regression test, not proof that the bug exists.
 
 - `agent(prompt, options)` runs one subagent. Options: `vendor`, `model`, `effort`, `sandbox`, `cwd`, `mcp`, `context`, `label`.
 - `parallel([...])` runs calls at the same time and waits for all of them.
@@ -144,7 +183,7 @@ fleet workflow review.wf.js --args '{"target":"src/retry.py"}' --name retry-revi
 - `log(msg)` reports progress. `--cap` limits how many agents run at once (default 6).
 </details>
 
-If the run is interrupted, `fleet resume retry-review` runs the script again: finished calls return their saved answers, the call that was running continues its session, and the rest run fresh. See [examples/](examples/).
+If the run is interrupted, `fleet resume retry-audit` replays the script. Matching completed calls return their saved answers. Interrupted calls with saved sessions can continue where they stopped. See [examples/](examples/).
 
 ## See everything in one place
 
@@ -169,7 +208,7 @@ Other commands: `fleet list` shows every session Fleet can reach. `fleet rename 
 |---|---|---|---|---|
 | Spawn subagents, resume, workflows | yes | yes | yes | yes |
 | Message an open interactive session | yes | yes | yes (shared service) | no |
-| Message a running background subagent | yes | yes | yes (over ACP) | yes (over ACP, 1.0.107+) |
+| Send a follow-up to a running background subagent | yes | queued, may finish before reading it | yes (over ACP) | yes (over ACP, 1.0.107+) |
 | Session-start hook and Fleet block from `install-hooks` | yes | yes | yes (a plugin) | no |
 | Pick MCP servers per worker (`--mcp`) | yes | yes | no | yes |
 | What `--sandbox read-only` uses | plan permission mode | OS sandbox | Fleet agent limited to read, glob and grep | tool deny list |
@@ -203,7 +242,7 @@ Fleet combines named live-session messaging, workers across vendors and resumabl
 
 ## Good to know
 
-- **`✓ delivered` isn't a read receipt.** An idle session picks a message up right away; a busy Codex session reads it after its current turn.
+- **`✓ delivered` isn't a read receipt.** Codex queues the message for its next turn. A one-turn background worker can finish without reading it.
 - **For Claude to Claude, use Claude Code's own `SendMessage`.** It is richer. Fleet is for the cross-vendor lane.
 - **Subagents don't share your chat.** Give them the paths and facts they need.
 - **Workflows run as you.** Run only scripts you trust. Resume replays the script, so keep prompts repeatable.
@@ -222,6 +261,6 @@ For a ZIP or checkout install, remove the `fleet` launcher and `share/fleet/<ver
 
 ## More tools for working with coding agents
 
-- [agent-context-kit](https://github.com/rojagtap/agent-context-kit): start every session with less context. MCP servers off by default, hidden skills, hooks instead of long instructions.
+- [agent-context-kit](https://github.com/rojagtap/agent-context-kit): choose which MCP servers and skills to load in Claude Code and Codex.
 - [designmap](https://github.com/rojagtap/designmap): keep track of the low-level design while your agent writes the code.
-- [wstool](https://github.com/rojagtap/wstool): one folder per feature, with worktrees across repos and a briefing your agent reads at start.
+- [wstool](https://github.com/rojagtap/wstool): group Git worktrees, a feature briefing and progress notes in one folder.
